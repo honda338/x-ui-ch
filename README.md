@@ -60,6 +60,29 @@ XUI_DAILY_TZ=Asia/Shanghai XUI_DAILY_DB=/var/lib/x-ui-ch/daily.db x-ui-daily sta
 
 > 面板升级（`x-ui update`）会覆盖 `/usr/bin/x-ui`，菜单 30 的入口消失，重跑 `install.sh cn` 就回来了；采集任务不受影响，一直在跑。
 
+## 面板内页面（编译补丁，可选）
+
+命令行能看到每日流量了，但要让「每日流量」出现在面板左侧菜单，必须重编面板——3x-ui v3 的前端是 React，产物用 `embed.FS` 烧进 Go 二进制，没有插件或外部目录机制。
+
+补丁 = 官方 v3.12.0 + `DailyPage` 页面 + `/panel/api/daily/traffic` 接口，数据仍读外挂采集库。
+
+编译（Windows 本机，zig 交叉编译，不需要 Docker）：
+
+```bash
+D:\five\3x-ui-daily\build.sh
+# 产物 D:\five\3x-ui-daily\src\build\x-ui
+```
+
+部署：
+
+```bash
+scp D:/five/3x-ui-daily/src/build/x-ui root@<vps>:/root/xui-patch/x-ui.bin
+```
+
+服务器上执行 `x-ui` → 菜单 **31 重打流量补丁**（或 `x-ui patch`）。脚本会校验 ELF 和接口、备份原二进制、替换、重启，启动失败自动回滚。
+
+> `x-ui update` 会把二进制换回官方版，菜单 31 消失——再跑一次 31 就回来了。补丁基于 v3.12.0，官方升大版本后需要重新编译。
+
 ## 做了什么
 
 1. 安装 MHSanaei 官方 3x-ui（全量模式）
