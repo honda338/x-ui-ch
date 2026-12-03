@@ -7248,6 +7248,28 @@ traffic_stats() {
 
 
 
+# ==================== 每日流量 ====================
+
+# 每日流量采集器（独立脚本，升级面板不影响采集）
+XUI_DAILY_HELPER="${XUI_DAILY_HELPER:-/usr/local/x-ui/x-ui_daily.sh}"
+XUI_CH_INSTALL_URL="https://raw.githubusercontent.com/honda338/x-ui-ch/main/install.sh"
+
+# 只负责展示，不阻塞（供子命令复用）
+show_daily_traffic() {
+    local days="${1:-14}"
+    if [[ ! -x "${XUI_DAILY_HELPER}" ]]; then
+        LOGE "每日流量采集器未安装：面板只存累计值，没有按天记录。"
+        echo -e "${yellow}一条命令安装：${plain}bash <(curl -Ls ${XUI_CH_INSTALL_URL}) daily"
+        return 1
+    fi
+    "${XUI_DAILY_HELPER}" show "${days}"
+}
+
+daily_traffic() {
+    show_daily_traffic "${1:-14}"
+    before_show_menu
+}
+
 show_usage() {
 
     echo -e "┌────────────────────────────────────────────────────────────────┐
@@ -7341,12 +7363,13 @@ show_menu() {
 │  ${green}27.${plain} Ookla 测速                                │
 │  ${green}28.${plain} 数据库备份/恢复                           │
 │  ${green}29.${plain} 流量统计                                  │
+│  ${green}30.${plain} 每日流量统计                              │
 ╚────────────────────────────────────────────────╝
 "
 
     show_status
 
-    echo && read -rp "请输入您的选择 [0-29]：" num
+    echo && read -rp "请输入您的选择 [0-30]：" num
 
 
 
@@ -7532,9 +7555,15 @@ show_menu() {
 
             ;;
 
+        30)
+
+            check_install && daily_traffic
+
+            ;;
+
         *)
 
-            LOGE "请输入正确的数字 [0-29]"
+            LOGE "请输入正确的数字 [0-30]"
 
             ;;
 
@@ -7653,6 +7682,24 @@ if [[ $# > 0 ]]; then
                 [[ $geo_updated -eq 0 ]] || restart 0
 
             fi
+
+            ;;
+
+        "daily")
+
+            check_install 0 && show_daily_traffic "${2:-14}"
+
+            ;;
+
+        "daily-status")
+
+            check_install 0 && "${XUI_DAILY_HELPER}" status
+
+            ;;
+
+        "daily-install")
+
+            bash <(curl -Ls "${XUI_CH_INSTALL_URL}") daily
 
             ;;
 
