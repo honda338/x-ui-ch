@@ -7270,6 +7270,64 @@ daily_traffic() {
     before_show_menu
 }
 
+# ==================== 面板补丁（每日流量页面） ====================
+
+# 补丁二进制由本机编译产出（3x-ui 源码 + DailyPage + /panel/api/daily/traffic），
+# 官方 x-ui update 会把二进制换回官方版，菜单 31 一键装回。
+XUI_PATCH_SRC="${XUI_PATCH_SRC:-/root/xui-patch/x-ui.bin}"
+
+patch_panel() {
+    local src="${XUI_PATCH_SRC}" bak magic
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        LOGE "需要 root 权限"
+        return 1
+    fi
+    if [[ ! -f "${src}" ]]; then
+        LOGE "找不到补丁二进制：${src}"
+        echo -e "${yellow}把编译好的 x-ui 放到 ${src}，或用 XUI_PATCH_SRC 指定路径。${plain}"
+        echo -e "${yellow}补丁基于 3x-ui v3.12.0，面板大版本升级后需要重新编译。${plain}"
+        return 1
+    fi
+    magic="$(head -c 4 "${src}" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    if [[ "${magic}" != "7f454c46" ]]; then
+        LOGE "不是 Linux 可执行文件（ELF）：${src}"
+        return 1
+    fi
+    if ! grep -aq "panel/api/daily/traffic" "${src}"; then
+        LOGE "这个二进制不含每日流量接口，拒绝安装：${src}"
+        return 1
+    fi
+
+    bak="/usr/local/x-ui/x-ui.bak.$(date +%Y%m%d_%H%M%S)"
+    if ! cp -f /usr/local/x-ui/x-ui "${bak}"; then
+        LOGE "备份原面板失败，已中止"
+        return 1
+    fi
+    LOGI "已备份原面板：${bak}"
+
+    if ! install -m 755 "${src}" /usr/local/x-ui/x-ui; then
+        LOGE "写入失败，回滚"
+        cp -f "${bak}" /usr/local/x-ui/x-ui
+        return 1
+    fi
+
+    systemctl restart x-ui > /dev/null 2>&1
+    sleep 3
+    if ! systemctl is-active --quiet x-ui; then
+        LOGE "面板启动失败，正在回滚"
+        cp -f "${bak}" /usr/local/x-ui/x-ui
+        systemctl restart x-ui > /dev/null 2>&1
+        sleep 2
+        systemctl is-active --quiet x-ui && LOGI "已回滚，面板恢复正常" || LOGE "回滚后面板仍未启动，请检查日志"
+        return 1
+    fi
+
+    LOGI "补丁已安装，面板已重启"
+    echo -e "  验证：登录面板，左侧菜单出现「每日流量」"
+    echo -e "  接口：/panel/api/daily/traffic（需要登录态）"
+    echo -e "  ${yellow}注意：x-ui update 之后要再跑一次本命令。${plain}"
+}
+
 show_usage() {
 
     echo -e "┌────────────────────────────────────────────────────────────────┐
@@ -7364,12 +7422,13 @@ show_menu() {
 │  ${green}28.${plain} 数据库备份/恢复                           │
 │  ${green}29.${plain} 流量统计                                  │
 │  ${green}30.${plain} 每日流量统计                              │
+│  ${green}31.${plain} 重打流量补丁                              │
 ╚────────────────────────────────────────────────╝
 "
 
     show_status
 
-    echo && read -rp "请输入您的选择 [0-30]：" num
+    echo && read -rp "请输入您的选择 [0-31]：" num
 
 
 
@@ -7561,9 +7620,15 @@ show_menu() {
 
             ;;
 
+        31)
+
+            check_install && patch_panel && before_show_menu
+
+            ;;
+
         *)
 
-            LOGE "请输入正确的数字 [0-30]"
+            LOGE "请输入正确的数字 [0-31]"
 
             ;;
 
@@ -7694,6 +7759,12 @@ if [[ $# > 0 ]]; then
         "daily-status")
 
             check_install 0 && "${XUI_DAILY_HELPER}" status
+
+            ;;
+
+        "patch")
+
+            check_install 0 && patch_panel
 
             ;;
 
