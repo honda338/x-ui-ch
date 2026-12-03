@@ -7305,9 +7305,11 @@ patch_panel() {
     fi
     LOGI "已备份原面板：${bak}"
 
-    if ! install -m 755 "${src}" /usr/local/x-ui/x-ui; then
+    # 注意：脚本里定义了同名函数 install()，必须用 cp+chmod，不能用 install 命令
+    if ! cp -f "${src}" /usr/local/x-ui/x-ui || ! chmod 755 /usr/local/x-ui/x-ui; then
         LOGE "写入失败，回滚"
         cp -f "${bak}" /usr/local/x-ui/x-ui
+        chmod 755 /usr/local/x-ui/x-ui
         return 1
     fi
 
