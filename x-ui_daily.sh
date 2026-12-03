@@ -132,7 +132,7 @@ SQL
 )"
     rc=$?
     if ((rc != 0)); then
-        LOGE "采集失败：${out%%$'\n'*}"
+        LOGE "采集失败：${out}"
         return 1
     fi
     chmod 600 "${XUI_DAILY_DB}" 2> /dev/null
@@ -331,7 +331,10 @@ daily_install() {
     cat > "${CRON_FILE}" <<EOF
 # x-ui-ch 每日流量采集（15 分钟一次）
 SHELL=/bin/bash
-*/15 * * * * root ${XUI_DAILY_HELPER} collect > /dev/null 2>&1
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+HOME=/root
+LANG=en_US.UTF-8
+*/15 * * * * root ${XUI_DAILY_HELPER} collect >> /var/log/x-ui-ch-daily.log 2>&1
 EOF
     chmod 644 "${CRON_FILE}"
 
