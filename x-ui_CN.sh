@@ -7304,6 +7304,8 @@ patch_panel() {
         return 1
     fi
     LOGI "已备份原面板：${bak}"
+    # 只保留最近 2 份备份，避免每次下发都堆 90M 占满磁盘
+    ls -1t /usr/local/x-ui/x-ui.bak.* 2>/dev/null | tail -n +3 | xargs -r rm -f
 
     # 注意：脚本里定义了同名函数 install()，必须用 cp+chmod，不能用 install 命令
     if ! cp -f "${src}" /usr/local/x-ui/x-ui || ! chmod 755 /usr/local/x-ui/x-ui; then
