@@ -1,0 +1,1611 @@
+diff --git a/.gitignore b/.gitignore
+index dc327b6..64d07b0 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -44,3 +44,12 @@ docker-compose.override.yml
+ 
+ # Ignore .env (Environment Variables) file
+ .env
++
++# local build toolchain / artifacts
++_tools/
++_gocache/
++x-ui-musl
++x-ui-linux
++x-ui-musl*
++x-ui-linux*
++xui-ch-dailypage-*.patch
+diff --git a/build.sh b/build.sh
+new file mode 100644
+index 0000000..31dabff
+--- /dev/null
++++ b/build.sh
+@@ -0,0 +1,44 @@
++#!/usr/bin/env bash
++# 一键编译 x-ui-ch 面板补丁二进制（Linux x86_64，musl 全静态）
++#
++#   ./build.sh          只编 Go（前端 dist 已存在时用这个）
++#   ./build.sh --fe     先编前端再编 Go（改了 tsx/css/i18n 必须用这个）
++#
++# 产物：./x-ui-musl  → scp 到服务器 /root/xui-patch/x-ui.bin.musl
++set -e
++
++cd "$(dirname "$0")"
++ROOT="$PWD"                      # MSYS 格式 /d/...  给 PATH
++WINROOT="$(pwd -W)"              # Windows 格式 D:/...  给 GOCACHE / CC
++
++echo "== root: $WINROOT"
++
++if [ "${1:-}" = "--fe" ]; then
++  echo "== 1/2 前端构建"
++  ( cd frontend && npm run build )
++fi
++
++echo "== 编译 Go（musl 静态）"
++export PATH="$ROOT/_tools/go/bin:$PATH"
++export GOPROXY=https://goproxy.cn,direct
++export GOCACHE="$WINROOT/_gocache"
++export GOOS=linux GOARCH=amd64 CGO_ENABLED=1
++
++ZIG="$WINROOT/_tools/zig/zig.exe"
++[ -x "$ROOT/_tools/zig/zig.exe" ] || { echo "缺少 zig: $ZIG"; exit 1; }
++
++CC="$ZIG cc -target x86_64-linux-musl" \
++  go build -trimpath -ldflags '-s -w -linkmode external -extldflags "-static"' \
++  -o x-ui-musl .
++
++echo "== 校验"
++ls -lh x-ui-musl
++printf 'ELF magic : '; head -c 4 x-ui-musl | od -An -tx1
++printf 'daily api : '; grep -ac 'panel/api/daily/traffic' x-ui-musl || true
++printf 'daily page: '; grep -ac 'DailyPage-' x-ui-musl || true
++printf 'sponsors  : '; grep -ac 'SponsorSlot' x-ui-musl || true   # 期望 0（已屏蔽）
++
++echo
++echo "部署："
++echo "  scp -C x-ui-musl hermes-vps:/root/xui-patch/x-ui.bin.musl"
++echo "  ssh hermes-vps  # 然后按 SKILL.md 里的替换+回滚步骤"
+diff --git a/deploy.sh b/deploy.sh
+new file mode 100644
+index 0000000..fca2528
+--- /dev/null
++++ b/deploy.sh
+@@ -0,0 +1,49 @@
++#!/usr/bin/env bash
++# 一键：编译 → 上传(IPv6直连) → 备份替换 → 重启 → 验证 → 失败自动回滚
++#   ./deploy.sh          只编 Go（没改前端）
++#   ./deploy.sh --fe     前端+Go（改了 tsx/css/i18n 用这个，也才多 3.5 秒）
++set -e
++cd "$(dirname "$0")"
++
++V6='2607:9d00:2000:204::67c3:909b'
++T0=$(date +%s)
++
++echo "== 1/4 编译"
++if [ "${1:-}" = "--fe" ]; then
++  ./build.sh --fe
++else
++  ./build.sh
++fi
++
++echo "== 2/4 上传（IPv6 直连）"
++time scp -6 -C -o StrictHostKeyChecking=no x-ui-musl "root@[$V6]:/root/xui-patch/x-ui.bin.incoming"
++
++echo "== 3/4 部署"
++ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
++set -e
++F=/root/xui-patch/x-ui.bin.incoming
++M=$(head -c 4 $F | od -An -tx1 | tr -d ' \n')
++[ "$M" = "7f454c46" ] || { echo "!! 不是 ELF ($M)，中止"; exit 1; }
++grep -aq 'panel/api/daily/traffic' $F || { echo "!! 缺 daily 接口，中止"; exit 1; }
++TS=$(date +%Y%m%d_%H%M%S)
++cp -f /usr/local/x-ui/x-ui /usr/local/x-ui/x-ui.bak.$TS
++cp -f $F /usr/local/x-ui/x-ui && chmod 755 /usr/local/x-ui/x-ui
++mv -f $F /root/xui-patch/x-ui.bin            # 同步补丁源
++systemctl restart x-ui
++sleep 10
++if ! systemctl is-active --quiet x-ui; then
++  echo "!! 启动失败，回滚"
++  systemctl status x-ui --no-pager -n 5 2>&1 | tail -5
++  cp -f /usr/local/x-ui/x-ui.bak.$TS /usr/local/x-ui/x-ui
++  systemctl restart x-ui; sleep 6
++  systemctl is-active x-ui && echo "已回滚到 $TS"
++  exit 1
++fi
++ls -1t /usr/local/x-ui/x-ui.bak.* 2>/dev/null | tail -n +3 | xargs -r rm -f
++echo "OK active  备份=x-ui.bak.$TS"
++REMOTE
++
++echo "== 4/4 验证"
++ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" "curl -sk -o /dev/null -w 'panel %{http_code}\n' --max-time 8 https://127.0.0.1:2087/heat/; grep -ac 'DailyPage-' /usr/local/x-ui/x-ui | xargs echo 'DailyPage chunks:'"
++
++echo "== 总耗时 $(( $(date +%s) - T0 )) 秒"
+diff --git a/frontend/src/pages/daily/DailyPage.css b/frontend/src/pages/daily/DailyPage.css
+new file mode 100644
+index 0000000..bf22351
+--- /dev/null
++++ b/frontend/src/pages/daily/DailyPage.css
+@@ -0,0 +1,406 @@
++.daily-page .daily-inner {
++  padding: 20px 24px 28px;
++  max-width: 1180px;
++  margin: 0 auto;
++}
++
++.daily-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 16px;
++  flex-wrap: wrap;
++}
++
++.daily-title {
++  margin: 0 0 4px !important;
++}
++
++.daily-cards {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 12px;
++  margin-bottom: 14px;
++}
++
++.daily-card :where(.ant-card-body) {
++  padding: 14px 16px 13px;
++}
++
++.daily-k {
++  display: block;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-v {
++  display: block;
++  margin-top: 6px;
++  font-size: 25px;
++  font-weight: 650;
++  letter-spacing: -0.8px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.15;
++}
++
++.daily-v em {
++  font-size: 12px;
++  font-weight: 500;
++  font-style: normal;
++  opacity: 0.55;
++  margin-left: 4px;
++  letter-spacing: 0;
++}
++
++.daily-d {
++  display: inline-block;
++  margin-top: 5px;
++  font-size: 12px;
++  opacity: 0.62;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-d b {
++  font-weight: 600;
++}
++
++.daily-d.worse b {
++  color: #ef4444;
++}
++
++.daily-d.better b {
++  color: #22c55e;
++}
++
++.daily-chart-card :where(.ant-card-body) {
++  padding: 8px 8px 2px;
++}
++
++.daily-svg {
++  display: block;
++  width: 100%;
++  height: auto;
++  overflow: visible;
++}
++
++.daily-grid {
++  stroke: currentColor;
++  stroke-opacity: 0.14;
++  stroke-dasharray: 2 4;
++}
++
++.daily-axl {
++  fill: currentColor;
++  fill-opacity: 0.55;
++  font-size: 10.5px;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-val {
++  fill: currentColor;
++  fill-opacity: 0.9;
++  font-size: 10.5px;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-bar {
++  cursor: pointer;
++  opacity: 0.92;
++  transition: opacity 0.13s ease;
++}
++
++.daily-bar.is-dim {
++  opacity: 0.14;
++}
++
++.daily-bar.is-focus {
++  opacity: 1;
++}
++
++.daily-legend {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 18px;
++  padding: 12px 4px 0;
++  font-size: 13px;
++}
++
++.daily-lg {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  cursor: pointer;
++  user-select: none;
++  padding: 2px 5px;
++  border-radius: 5px;
++  transition: background 0.12s ease, opacity 0.12s ease;
++}
++
++.daily-lg:hover {
++  background: rgba(127, 127, 127, 0.1);
++}
++
++.daily-lg.off {
++  opacity: 0.35;
++  text-decoration: line-through;
++}
++
++.daily-lg i {
++  width: 9px;
++  height: 9px;
++  border-radius: 2.5px;
++  display: block;
++  flex: 0 0 auto;
++}
++
++.daily-lg b {
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-pct {
++  opacity: 0.55;
++  font-variant-numeric: tabular-nums;
++}
++
++@media (max-width: 720px) {
++  .daily-cards {
++    grid-template-columns: 1fr;
++  }
++
++  .daily-page .daily-inner {
++    padding: 14px 12px 22px;
++  }
++}
++
++/* ---------- 套餐用量卡 ---------- */
++.daily-plan-card {
++  margin-bottom: 10px;
++}
++
++.daily-plan-card :where(.ant-card-body) {
++  padding: 14px 16px 12px;
++}
++
++.daily-plan-top {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 12px;
++  flex-wrap: wrap;
++}
++
++.daily-plan-k {
++  display: block;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-plan-v {
++  display: block;
++  margin-top: 4px;
++  font-size: 30px;
++  font-weight: 700;
++  letter-spacing: -1px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.1;
++}
++
++.daily-plan-v em {
++  font-size: 13px;
++  font-weight: 500;
++  font-style: normal;
++  opacity: 0.55;
++  margin-left: 5px;
++  letter-spacing: 0;
++}
++
++.daily-badge {
++  font-size: 11.5px;
++  padding: 3px 9px;
++  border-radius: 20px;
++  font-weight: 600;
++}
++
++.daily-badge.ok {
++  background: rgba(34, 197, 94, 0.14);
++  color: #22c55e;
++}
++
++.daily-badge.warn {
++  background: rgba(245, 158, 11, 0.16);
++  color: #f59e0b;
++}
++
++.daily-badge.bad {
++  background: rgba(239, 68, 68, 0.16);
++  color: #ef4444;
++}
++
++.daily-track {
++  position: relative;
++  height: 12px;
++  border-radius: 6px;
++  background: rgba(127, 127, 127, 0.12);
++  margin: 13px 0 10px;
++  overflow: hidden;
++}
++
++.daily-track-fill {
++  position: absolute;
++  inset: 0 auto 0 0;
++  border-radius: 6px;
++  min-width: 3px;
++}
++
++.daily-track-fill.ok {
++  background: linear-gradient(90deg, #22c55e, #4ade80);
++}
++
++.daily-track-fill.warn {
++  background: linear-gradient(90deg, #f59e0b, #fbbf24);
++}
++
++.daily-track-fill.bad {
++  background: linear-gradient(90deg, #ef4444, #f87171);
++}
++
++.daily-track-ghost {
++  position: absolute;
++  inset: 0 auto 0 0;
++  border-radius: 6px;
++  background: repeating-linear-gradient(
++    45deg,
++    rgba(127, 127, 127, 0.45) 0 5px,
++    transparent 5px 10px
++  );
++}
++
++.daily-track-mark {
++  position: absolute;
++  top: -3px;
++  bottom: -3px;
++  width: 2px;
++  background: currentColor;
++  opacity: 0.45;
++  border-radius: 2px;
++}
++
++.daily-plan-foot {
++  display: flex;
++  gap: 22px;
++  flex-wrap: wrap;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-plan-foot b {
++  opacity: 1;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++
++/* ---------- 日历热力图 ---------- */
++.daily-cal-card {
++  margin-bottom: 10px;
++}
++
++.daily-cal-card :where(.ant-card-body) {
++  padding: 12px 12px 14px;
++}
++
++.daily-cal-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin: 0 4px 12px;
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.daily-cal-legend {
++  display: flex;
++  align-items: center;
++  gap: 4px;
++  font-size: 11px;
++  font-weight: 400;
++  opacity: 0.62;
++}
++
++.daily-cal-legend i {
++  width: 12px;
++  height: 12px;
++  border-radius: 3px;
++  display: block;
++}
++
++.daily-cal-sw0 {
++  background: rgba(127, 127, 127, 0.12);
++}
++
++.daily-cal {
++  display: grid;
++  grid-template-columns: repeat(7, minmax(0, 1fr));
++  gap: 6px;
++  padding: 0 4px;
++}
++
++.daily-cal-h {
++  font-size: 11px;
++  opacity: 0.55;
++  text-align: center;
++  padding-bottom: 2px;
++}
++
++.daily-hcell {
++  border-radius: 8px;
++  padding: 6px 8px 7px;
++  min-height: 52px;
++  background: rgba(127, 127, 127, 0.08);
++  transition:
++    transform 0.1s ease,
++    box-shadow 0.1s ease;
++}
++
++.daily-hcell.on:hover {
++  transform: translateY(-1px);
++  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
++}
++
++.daily-hcell-d {
++  font-size: 11.5px;
++  font-weight: 600;
++  opacity: 0.85;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hcell-v {
++  display: block;
++  margin-top: 3px;
++  font-size: 11px;
++  font-variant-numeric: tabular-nums;
++  opacity: 0.9;
++}
++
++.daily-hcell.peak .daily-hcell-d::after {
++  content: " ▲";
++  font-size: 9px;
++  opacity: 0.8;
++}
++
++@media (max-width: 720px) {
++  .daily-cal {
++    gap: 4px;
++  }
++
++  .daily-hcell {
++    min-height: 44px;
++    padding: 4px 5px 5px;
++  }
++
++  .daily-hcell-v {
++    font-size: 10px;
++  }
++}
+diff --git a/frontend/src/pages/daily/DailyPage.tsx b/frontend/src/pages/daily/DailyPage.tsx
+new file mode 100644
+index 0000000..73e3a19
+--- /dev/null
++++ b/frontend/src/pages/daily/DailyPage.tsx
+@@ -0,0 +1,514 @@
++import { useEffect, useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Card, ConfigProvider, Empty, Layout, Segmented, Spin, Typography } from 'antd';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './DailyPage.css';
++
++interface DailyRow {
++  day: string;
++  email: string;
++  up: number;
++  down: number;
++}
++
++interface DailyPayload {
++  rows: DailyRow[];
++  dbPath: string;
++  available: boolean;
++  error?: string;
++  generatedAt: number;
++}
++
++type Granularity = 'day' | 'week' | 'month';
++
++interface Bucket {
++  key: string;
++  label: string;
++  total: number;
++  parts: Record<string, { up: number; down: number; total: number }>;
++}
++
++const GIB = 1024 ** 3;
++const PALETTE = ['#ec4899', '#38bdf8', '#f59e0b', '#a3e635', '#a78bfa', '#fb923c', '#f43f5e', '#2dd4bf'];
++/** 套餐月流量上限（TB） */
++const PLAN_TB = 2;
++const PLAN_BYTES = PLAN_TB * 1024 * GIB;
++const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
++
++const gb = (bytes: number): string => (bytes / GIB).toFixed(2);
++
++function ymd(d: Date): string {
++  const m = String(d.getMonth() + 1).padStart(2, '0');
++  const day = String(d.getDate()).padStart(2, '0');
++  return `${d.getFullYear()}-${m}-${day}`;
++}
++
++function niceScale(rawMax: number, ticks: number): { step: number; max: number } {
++  const raw = rawMax / ticks;
++  const exp = Math.floor(Math.log10(raw || 1));
++  const f = raw / Math.pow(10, exp);
++  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
++  const step = nf * Math.pow(10, exp);
++  return { step, max: step * ticks };
++}
++
++function bucketize(rows: DailyRow[], emails: string[], mode: Granularity): Bucket[] {
++  const map = new Map<string, Bucket>();
++
++  rows.forEach((r) => {
++    const dt = new Date(`${r.day}T00:00:00`);
++    let key: string;
++    let label: string;
++    if (mode === 'day') {
++      key = r.day;
++      label = r.day.slice(5).replace('-', '/');
++    } else if (mode === 'week') {
++      const dow = (dt.getDay() + 6) % 7;
++      const mon = new Date(dt);
++      mon.setDate(dt.getDate() - dow);
++      key = ymd(mon);
++      label = key.slice(5).replace('-', '/');
++    } else {
++      key = r.day.slice(0, 7);
++      label = `${Number(key.slice(5))}月`;
++    }
++    if (!map.has(key)) {
++      const parts: Bucket['parts'] = {};
++      emails.forEach((e) => {
++        parts[e] = { up: 0, down: 0, total: 0 };
++      });
++      map.set(key, { key, label, total: 0, parts });
++    }
++    const bucket = map.get(key);
++    if (!bucket) return;
++    if (!bucket.parts[r.email]) {
++      bucket.parts[r.email] = { up: 0, down: 0, total: 0 };
++    }
++    const p = bucket.parts[r.email];
++    p.up += r.up;
++    p.down += r.down;
++    p.total = p.up + p.down;
++  });
++
++  return [...map.values()]
++    .sort((a, b) => (a.key < b.key ? -1 : 1))
++    .map((b) => {
++      b.total = emails.reduce((s, e) => s + (b.parts[e]?.total ?? 0), 0);
++      return b;
++    });
++}
++
++export default function DailyPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [payload, setPayload] = useState<DailyPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [range, setRange] = useState<Granularity>('day');
++  const [hidden, setHidden] = useState<string[]>([]);
++  const [focus, setFocus] = useState<string | null>(null);
++
++  useEffect(() => {
++    let alive = true;
++    HttpUtil.get<DailyPayload>('/panel/api/daily/traffic', undefined, { silent: true })
++      .then((msg) => {
++        if (!alive) return;
++        if (msg?.success && msg.obj) {
++          setPayload(msg.obj);
++        } else {
++          setPayload({ rows: [], dbPath: '', available: false, error: msg?.msg || 'load failed', generatedAt: 0 });
++        }
++      })
++      .catch(() => {
++        if (alive) setPayload({ rows: [], dbPath: '', available: false, error: 'network error', generatedAt: 0 });
++      })
++      .finally(() => {
++        if (alive) setLoading(false);
++      });
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  const emails = useMemo(() => {
++    const set = new Set<string>();
++    (payload?.rows ?? []).forEach((r) => set.add(r.email));
++    return [...set].sort();
++  }, [payload]);
++
++  const visible = useMemo(() => emails.filter((e) => !hidden.includes(e)), [emails, hidden]);
++  const colorOf = (email: string): string => PALETTE[Math.max(0, emails.indexOf(email)) % PALETTE.length];
++
++  const buckets = useMemo(
++    () => bucketize(payload?.rows ?? [], visible.length ? visible : emails, range),
++    [payload, visible, emails, range],
++  );
++
++  const dayBuckets = useMemo(() => bucketize(payload?.rows ?? [], emails, 'day'), [payload, emails]);
++  const allDays = useMemo(() => dayBuckets.reduce((s, b) => s + b.total, 0), [dayBuckets]);
++  const today = dayBuckets[dayBuckets.length - 1];
++  const prevDay = dayBuckets[dayBuckets.length - 2];
++  const last7 = dayBuckets.slice(-7).reduce((s, b) => s + b.total, 0);
++  const deltaPct = prevDay && prevDay.total > 0 && today ? ((today.total - prevDay.total) / prevDay.total) * 100 : 0;
++
++  const totalsByClient = useMemo(() => {
++    const out: Record<string, number> = {};
++    emails.forEach((e) => {
++      out[e] = (payload?.rows ?? []).reduce((s, r) => (r.email === e ? s + r.up + r.down : s), 0);
++    });
++    return out;
++  }, [payload, emails]);
++
++  const sumAll = Object.values(totalsByClient).reduce((a, b) => a + b, 0) || 1;
++
++  // 套餐用量：以最新有数据的那天所属月份为准
++  const monthStat = useMemo(() => {
++    const last = dayBuckets[dayBuckets.length - 1];
++    if (!last) return null;
++    const monthPrefix = last.key.slice(0, 7);
++    const [y, m] = monthPrefix.split('-').map(Number);
++    const monthDays = new Date(y, m, 0).getDate();
++    const elapsed = Math.max(1, Number(last.key.slice(8, 10)));
++    const used = dayBuckets
++      .filter((b) => b.key.startsWith(monthPrefix))
++      .reduce((s, b) => s + b.total, 0);
++    const dailyAvg = used / elapsed;
++    const forecast = dailyAvg * monthDays;
++    const pct = (used / PLAN_BYTES) * 100;
++    const fPct = (forecast / PLAN_BYTES) * 100;
++    const level: 'ok' | 'warn' | 'bad' = fPct > 100 ? 'bad' : fPct > 80 ? 'warn' : 'ok';
++    const label = fPct > 100 ? '预计超量' : fPct > 80 ? '接近上限' : '安全';
++    return {
++      monthDays,
++      elapsed,
++      used,
++      dailyAvg,
++      forecast,
++      pct,
++      fPct,
++      level,
++      label,
++      remainDays: Math.max(0, monthDays - elapsed),
++    };
++  }, [dayBuckets]);
++
++  // 日历：一格一天
++  const calendar = useMemo(() => {
++    const last = dayBuckets[dayBuckets.length - 1];
++    if (!last) return { cells: [] as Array<{ d: number; v: number } | null>, maxV: 0, title: '' };
++    const [y, m] = last.key.slice(0, 7).split('-').map(Number);
++    const total = new Date(y, m, 0).getDate();
++    const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7;
++    const valueByDay = new Map(dayBuckets.map((b) => [b.key, b.total]));
++    const maxV = Math.max(...dayBuckets.map((b) => b.total), 0);
++    const cells: Array<{ d: number; v: number } | null> = [];
++    for (let i = 0; i < lead; i += 1) cells.push(null);
++    for (let d = 1; d <= total; d += 1) {
++      const key = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
++      cells.push({ d, v: valueByDay.get(key) ?? 0 });
++    }
++    return { cells, maxV, title: `${y} 年 ${m} 月` };
++  }, [dayBuckets]);
++
++  // ---- chart geometry ----
++  const W = 960;
++  const H = 340;
++  const L = 58;
++  const R = 14;
++  const T = 34;
++  const B = 44;
++  const iw = W - L - R;
++  const ih = H - T - B;
++
++  const peak = buckets.reduce((max, b) => {
++    const s = visible.reduce((acc, e) => acc + (b.parts[e]?.total ?? 0), 0);
++    return Math.max(max, s / GIB);
++  }, 0);
++  // 顶部留 15% 余量，柱顶数值才不会贴到上边框
++  const { step: yStep, max: yMax } = niceScale((peak || 1) * 1.15, 5);
++  const yOf = (v: number): number => T + ih - (v / (yMax * GIB)) * ih;
++
++  const step = buckets.length ? iw / buckets.length : iw;
++  const bw = Math.min(52, step * 0.5);
++
++  const pageClass = ['daily-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="daily-inner">
++              <div className="daily-header">
++                <div>
++                  <Typography.Title level={3} className="daily-title">
++                    {t('pages.daily.title', '每日流量')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    {payload?.dbPath ? `数据源 ${payload.dbPath}` : '按客户端统计的每日用量'}
++                  </Typography.Text>
++                </div>
++                <Segmented<Granularity>
++                  value={range}
++                  onChange={(v) => setRange(v)}
++                  options={[
++                    { label: '日常', value: 'day' },
++                    { label: '每周', value: 'week' },
++                    { label: '每月', value: 'month' },
++                  ]}
++                />
++              </div>
++
++              <Spin spinning={loading} delay={150}>
++                {!loading && !payload?.available ? (
++                  <Empty description={payload?.error || '未找到采集数据'} />
++                ) : (
++                  <>
++                    {monthStat && (
++                      <Card size="small" className="daily-plan-card">
++                        <div className="daily-plan-top">
++                          <div>
++                            <span className="daily-plan-k">本月套餐用量</span>
++                            <span className="daily-plan-v">
++                              {gb(monthStat.used)}
++                              <em>/ {PLAN_TB} TB</em>
++                            </span>
++                          </div>
++                          <span className={`daily-badge ${monthStat.level}`}>
++                            {monthStat.label} · 已用 {monthStat.pct.toFixed(1)}%
++                          </span>
++                        </div>
++                        <div className="daily-track">
++                          <div
++                            className={`daily-track-fill ${monthStat.level}`}
++                            style={{ width: `${Math.min(monthStat.pct, 100).toFixed(2)}%` }}
++                          />
++                          <div
++                            className="daily-track-ghost"
++                            style={{
++                              left: `${Math.min(monthStat.pct, 100).toFixed(2)}%`,
++                              width: `${Math.min(
++                                Math.max(monthStat.fPct - monthStat.pct, 0),
++                                100 - Math.min(monthStat.pct, 100),
++                              ).toFixed(2)}%`,
++                            }}
++                          />
++                          <div
++                            className="daily-track-mark"
++                            style={{
++                              left: `${((monthStat.elapsed / monthStat.monthDays) * 100).toFixed(2)}%`,
++                            }}
++                          />
++                        </div>
++                        <div className="daily-plan-foot">
++                          <span>
++                            已用 <b>{gb(monthStat.used)} GB</b>
++                          </span>
++                          <span>
++                            日均 <b>{gb(monthStat.dailyAvg)} GB</b>
++                          </span>
++                          <span>
++                            月底预计 <b>{gb(monthStat.forecast).split('.')[0]} GB</b>
++                          </span>
++                          <span>
++                            剩 <b>{monthStat.remainDays}</b> 天 · 还能用{' '}
++                            <b>{gb(Math.max(0, PLAN_BYTES - monthStat.used)).split('.')[0]} GB</b>
++                          </span>
++                        </div>
++                      </Card>
++                    )}
++
++                    <div className="daily-cards">
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">今日 · {today?.key ?? '—'}</span>
++                        <span className="daily-v">
++                          {gb(today?.total ?? 0)}
++                          <em>GB</em>
++                        </span>
++                        <span className={`daily-d ${deltaPct >= 0 ? 'worse' : 'better'}`}>
++                          <b>
++                            {deltaPct >= 0 ? '↑' : '↓'} {Math.abs(deltaPct).toFixed(0)}%
++                          </b>{' '}
++                          较前一日
++                        </span>
++                      </Card>
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">近 7 天</span>
++                        <span className="daily-v">
++                          {gb(last7)}
++                          <em>GB</em>
++                        </span>
++                        <span className="daily-d">日均 {gb(last7 / 7)} GB</span>
++                      </Card>
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">全部（{dayBuckets.length} 天）</span>
++                        <span className="daily-v">
++                          {gb(allDays)}
++                          <em>GB</em>
++                        </span>
++                        <span className="daily-d">
++                          日均 {gb(allDays / Math.max(1, dayBuckets.length))} GB
++                        </span>
++                      </Card>
++                    </div>
++
++                    <Card size="small" className="daily-chart-card">
++                      <svg className="daily-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMidYMid meet">
++                        <text className="daily-axl" x={L - 10} y={T - 19} textAnchor="end" style={{ fontSize: 10 }}>
++                          GB
++                        </text>
++                        {Array.from({ length: 6 }, (_, i) => {
++                          const val = yStep * i;
++                          const yy = T + ih - (val / yMax) * ih;
++                          return (
++                            <g key={`grid-${i}`}>
++                              <line className="daily-grid" x1={L} y1={yy} x2={W - R} y2={yy} />
++                              <text className="daily-axl" x={L - 10} y={yy + 3.5} textAnchor="end">
++                                {Number(val.toFixed(2))}
++                              </text>
++                            </g>
++                          );
++                        })}
++                        {buckets.map((b, i) => {
++                          const cx = L + step * i + step / 2;
++                          let acc = 0;
++                          const visibleTotal = visible.reduce((s, e) => s + (b.parts[e]?.total ?? 0), 0);
++                          return (
++                            <g key={b.key}>
++                              {visible.map((email, ci) => {
++                                const v = b.parts[email]?.total ?? 0;
++                                if (v <= 0) return null;
++                                const y0 = yOf(acc);
++                                const y1 = yOf(acc + v);
++                                const h = Math.max(1.5, y0 - y1);
++                                const isTop = ci === visible.length - 1;
++                                const r = isTop ? Math.min(4, h / 2, bw / 2) : 0;
++                                const dim = focus !== null && focus !== email;
++                                acc += v;
++                                return (
++                                  <path
++                                    key={`${b.key}-${email}`}
++                                    className={`daily-bar${dim ? ' is-dim' : ''}${
++                                      focus === email ? ' is-focus' : ''
++                                    }`}
++                                    fill={colorOf(email)}
++                                    stroke="rgba(0,0,0,.45)"
++                                    strokeWidth={1}
++                                    d={`M${(cx - bw / 2).toFixed(1)},${y0.toFixed(1)}
++                                       v${(-h + r).toFixed(1)} q0,${-r} ${r},${-r}
++                                       h${(bw - 2 * r).toFixed(1)} q${r},0 ${r},${r}
++                                       v${(h - r).toFixed(1)} z`}
++                                    onMouseEnter={() => setFocus(email)}
++                                    onMouseLeave={() => setFocus(null)}
++                                  >
++                                    <title>
++                                      {`${b.key} · ${email}\n合计 ${gb(v)} GB`}
++                                    </title>
++                                  </path>
++                                );
++                              })}
++                              {visibleTotal > 0 && (
++                                <text
++                                  className="daily-val"
++                                  x={cx}
++                                  y={yOf(visibleTotal) - 7}
++                                  textAnchor="middle"
++                                >
++                                  {gb(visibleTotal)}
++                                </text>
++                              )}
++                              <text className="daily-axl" x={cx} y={H - 13} textAnchor="middle">
++                                {b.label}
++                              </text>
++                            </g>
++                          );
++                        })}
++                      </svg>
++                    </Card>
++
++                    <Card size="small" className="daily-cal-card">
++                      <div className="daily-cal-head">
++                        <span>{calendar.title}</span>
++                        <div className="daily-cal-legend">
++                          少
++                          <i className="daily-cal-sw0" />
++                          <i style={{ background: 'rgba(236,72,153,.25)' }} />
++                          <i style={{ background: 'rgba(236,72,153,.5)' }} />
++                          <i style={{ background: 'rgba(236,72,153,.75)' }} />
++                          <i style={{ background: '#ec4899' }} />
++                          多
++                        </div>
++                      </div>
++                      <div className="daily-cal">
++                        {WEEKDAYS.map((w) => (
++                          <div key={`wd-${w}`} className="daily-cal-h">
++                            {w}
++                          </div>
++                        ))}
++                        {calendar.cells.map((cell, idx) => {
++                          if (!cell) return <div key={`blank-${idx}`} />;
++                          if (!cell.v) {
++                            return (
++                              <div key={`d-${cell.d}`} className="daily-hcell">
++                                <div className="daily-hcell-d">{cell.d}</div>
++                              </div>
++                            );
++                          }
++                          const ratio = calendar.maxV > 0 ? cell.v / calendar.maxV : 0;
++                          const alpha =
++                            ratio >= 0.75 ? 1 : ratio >= 0.5 ? 0.75 : ratio >= 0.25 ? 0.5 : 0.25;
++                          const isPeak = cell.v === calendar.maxV;
++                          return (
++                            <div
++                              key={`d-${cell.d}`}
++                              className={`daily-hcell on${isPeak ? ' peak' : ''}`}
++                              style={{ background: `rgba(236,72,153,${alpha})` }}
++                              title={`${cell.d} 日 ${gb(cell.v)} GB`}
++                            >
++                              <div className="daily-hcell-d">{cell.d}</div>
++                              <span className="daily-hcell-v">{gb(cell.v)}</span>
++                            </div>
++                          );
++                        })}
++                      </div>
++                    </Card>
++
++                    <div className="daily-legend">
++                      {emails.map((email) => (
++                        <div
++                          key={email}
++                          className={`daily-lg${hidden.includes(email) ? ' off' : ''}`}
++                          onClick={() =>
++                            setHidden((prev) =>
++                              prev.includes(email) ? prev.filter((x) => x !== email) : [...prev, email],
++                            )
++                          }
++                          onMouseEnter={() => {
++                            if (!hidden.includes(email)) setFocus(email);
++                          }}
++                          onMouseLeave={() => setFocus(null)}
++                        >
++                          <i style={{ background: colorOf(email) }} />
++                          <span>{email}</span>
++                          <b>{gb(totalsByClient[email] ?? 0)} GB</b>
++                          <span className="daily-pct">
++                            {(((totalsByClient[email] ?? 0) / sumAll) * 100).toFixed(0)}%
++                          </span>
++                        </div>
++                      ))}
++                    </div>
++                  </>
++                )}
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++    </ConfigProvider>
++  );
++}
+diff --git a/frontend/src/pages/index/IndexPage.tsx b/frontend/src/pages/index/IndexPage.tsx
+index 63fda3f..a3788c7 100644
+--- a/frontend/src/pages/index/IndexPage.tsx
++++ b/frontend/src/pages/index/IndexPage.tsx
+@@ -22,7 +22,6 @@ import { useStatusQuery } from '@/api/queries/useStatusQuery';
+ import { useMediaQuery } from '@/hooks/useMediaQuery';
+ import AppSidebar from '@/layouts/AppSidebar';
+ import { LazyMount } from '@/components/utility';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { setMessageInstance } from '@/utils/messageBus';
+ import OverviewActionBar from './OverviewActionBar';
+ import VitalTile from './VitalTile';
+@@ -226,8 +225,6 @@ export default function IndexPage() {
+                     onOpenVersionSwitch={() => setVersionOpen(true)}
+                   />
+ 
+-                  <SponsorSlot slot="dashboard" />
+-
+                   {health && (
+                     <div className="ov-health" style={{ color: health.color }}>
+                       <span className="ov-health-mark" />
+diff --git a/frontend/src/pages/login/LoginPage.tsx b/frontend/src/pages/login/LoginPage.tsx
+index 8c6a96e..1c4a26f 100644
+--- a/frontend/src/pages/login/LoginPage.tsx
++++ b/frontend/src/pages/login/LoginPage.tsx
+@@ -27,7 +27,6 @@ import { FormProvider, useForm } from 'react-hook-form';
+ import { HttpUtil, LanguageManager } from '@/utils';
+ import { FormField, rhfZodValidate } from '@/components/form/rhf';
+ import { setMessageInstance } from '@/utils/messageBus';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { pauseAnimationsUntilLeave, themeModeKey, useTheme } from '@/hooks/useTheme';
+ import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
+ import './LoginPage.css';
+@@ -251,7 +250,6 @@ export default function LoginPage() {
+                     </Form.Item>
+                   </Form>
+                 </FormProvider>
+-                <SponsorSlot slot="login" variant="compact" className="login-sponsor" />
+               </div>
+             )}
+           </div>
+diff --git a/frontend/src/routes/panelRoutes.tsx b/frontend/src/routes/panelRoutes.tsx
+index b003a11..65b4f3f 100644
+--- a/frontend/src/routes/panelRoutes.tsx
++++ b/frontend/src/routes/panelRoutes.tsx
+@@ -2,8 +2,8 @@ import { lazy } from 'react';
+ import type { ComponentType } from 'react';
+ import {
+   ApiOutlined,
++  AreaChartOutlined,
+   ClusterOutlined,
+-  CrownOutlined,
+   DashboardOutlined,
+   ExportOutlined,
+   GlobalOutlined,
+@@ -24,7 +24,7 @@ const HostsPage = lazy(() => import('@/pages/hosts/HostsPage'));
+ const SettingsPage = lazy(() => import('@/pages/settings/SettingsPage'));
+ const XrayPage = lazy(() => import('@/pages/xray/XrayPage'));
+ const ApiDocsPage = lazy(() => import('@/pages/api-docs/ApiDocsPage'));
+-const SponsorsPage = lazy(() => import('@/pages/sponsors/SponsorsPage'));
++const DailyPage = lazy(() => import('@/pages/daily/DailyPage'));
+ 
+ export interface PanelRoute {
+   path: string;
+@@ -39,6 +39,7 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/', titleKey: 'menu.dashboard', icon: DashboardOutlined, component: IndexPage },
+   { path: '/inbounds', titleKey: 'menu.inbounds', icon: ImportOutlined, component: InboundsPage },
+   { path: '/clients', titleKey: 'menu.clients', icon: TeamOutlined, component: ClientsPage },
++  { path: '/daily', titleKey: 'menu.dailyTraffic', icon: AreaChartOutlined, component: DailyPage },
+   { path: '/groups', titleKey: 'menu.groups', icon: TagsOutlined, component: GroupsPage },
+   { path: '/nodes', titleKey: 'menu.nodes', icon: ClusterOutlined, component: NodesPage },
+   { path: '/hosts', titleKey: 'menu.hosts', icon: GlobalOutlined, component: HostsPage },
+@@ -47,7 +48,6 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/settings', titleKey: 'menu.settings', icon: SettingOutlined, component: SettingsPage },
+   { path: '/xray', titleKey: 'menu.xray', icon: ToolOutlined, component: XrayPage },
+   { path: '/api-docs', titleKey: 'menu.apiDocs', icon: ApiOutlined, component: ApiDocsPage },
+-  { path: '/sponsors', titleKey: 'menu.sponsors', icon: CrownOutlined, component: SponsorsPage },
+ ];
+ 
+ export const PANEL_ROUTE_PATHS = PANEL_ROUTES.map((route) => route.path);
+diff --git a/internal/web/controller/api.go b/internal/web/controller/api.go
+index 879b6e9..4378ffb 100644
+--- a/internal/web/controller/api.go
++++ b/internal/web/controller/api.go
+@@ -241,6 +241,9 @@ func (a *APIController) initRouter(g *gin.RouterGroup, router http.Handler) {
+ 	hosts := api.Group("/hosts")
+ 	a.hostController = NewHostController(hosts)
+ 
++	// Daily traffic — read-only view of the external collector (x-ui_daily.sh).
++	NewDailyController(api.Group("/daily"))
++
+ 	// Settings + Xray config management live under the API surface too, so the
+ 	// same API token drives them. Paths are /panel/api/setting/* and
+ 	// /panel/api/xray/*.
+diff --git a/internal/web/controller/daily.go b/internal/web/controller/daily.go
+new file mode 100644
+index 0000000..71a049e
+--- /dev/null
++++ b/internal/web/controller/daily.go
+@@ -0,0 +1,107 @@
++package controller
++
++import (
++	"database/sql"
++	"os"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	_ "github.com/mattn/go-sqlite3"
++)
++
++// dailyTrafficDB is the external collector's SQLite file (written by x-ui_daily.sh).
++const dailyTrafficDB = "/var/lib/x-ui-ch/daily.db"
++
++// DailyTrafficRow is one (day, email) slice of the collector's history.
++type DailyTrafficRow struct {
++	Day   string `json:"day" example:"2026-12-12"`
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++}
++
++// DailyTrafficState is the collector's last sampled cumulative counter per email.
++type DailyTrafficState struct {
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++	Ts    int64  `json:"ts" example:"1735689600"`
++}
++
++// DailyTrafficPayload is what the panel's 每日流量 page renders.
++type DailyTrafficPayload struct {
++	Rows        []DailyTrafficRow   `json:"rows"`
++	State       []DailyTrafficState `json:"state"`
++	DBPath      string              `json:"dbPath" example:"/var/lib/x-ui-ch/daily.db"`
++	Available   bool                `json:"available" example:"true"`
++	Error       string              `json:"error,omitempty"`
++	GeneratedAt int64               `json:"generatedAt" example:"1735689600"`
++}
++
++// DailyController serves the externally collected per-day traffic history.
++// The panel itself only stores cumulative counters, so this page is read-only.
++type DailyController struct {
++	BaseController
++}
++
++// NewDailyController creates the controller and registers its routes.
++func NewDailyController(g *gin.RouterGroup) *DailyController {
++	a := &DailyController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *DailyController) initRouter(g *gin.RouterGroup) {
++	g.GET("/traffic", a.traffic)
++}
++
++// traffic returns every daily row plus the collector's last sample state.
++func (a *DailyController) traffic(c *gin.Context) {
++	payload := DailyTrafficPayload{
++		Rows:        []DailyTrafficRow{},
++		State:       []DailyTrafficState{},
++		DBPath:      dailyTrafficDB,
++		GeneratedAt: time.Now().Unix(),
++	}
++
++	if _, err := os.Stat(dailyTrafficDB); err != nil {
++		payload.Error = "collector db not found: " + dailyTrafficDB
++		jsonObj(c, payload, nil)
++		return
++	}
++
++	db, err := sql.Open("sqlite3", "file:"+dailyTrafficDB+"?mode=ro")
++	if err != nil {
++		payload.Error = "open failed: " + err.Error()
++		jsonObj(c, payload, nil)
++		return
++	}
++	defer db.Close()
++
++	rows, err := db.Query("SELECT day, email, up, down FROM daily ORDER BY day")
++	if err != nil {
++		payload.Error = "query failed: " + err.Error()
++		jsonObj(c, payload, nil)
++		return
++	}
++	for rows.Next() {
++		var r DailyTrafficRow
++		if err := rows.Scan(&r.Day, &r.Email, &r.Up, &r.Down); err == nil {
++			payload.Rows = append(payload.Rows, r)
++		}
++	}
++	rows.Close()
++
++	if stateRows, err := db.Query("SELECT email, up, down, ts FROM state"); err == nil {
++		for stateRows.Next() {
++			var s DailyTrafficState
++			if err := stateRows.Scan(&s.Email, &s.Up, &s.Down, &s.Ts); err == nil {
++				payload.State = append(payload.State, s)
++			}
++		}
++		stateRows.Close()
++	}
++
++	payload.Available = true
++	jsonObj(c, payload, nil)
++}
+diff --git a/internal/web/translation/ar-EG.json b/internal/web/translation/ar-EG.json
+index 7238b09..459a3b4 100644
+--- a/internal/web/translation/ar-EG.json
++++ b/internal/web/translation/ar-EG.json
+@@ -132,7 +132,8 @@
+     "themeLight": "فاتح",
+     "themeDark": "داكن",
+     "themeUltraDark": "داكن فائق",
+-    "themeSystem": "النظام"
++    "themeSystem": "النظام",
++    "dailyTraffic": "حركة المرور اليومية"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "زيارة",
+       "yourBrand": "علامتك التجارية هنا",
+       "yourBrandText": "ضع شركتك أمام آلاف مسؤولي الخوادم الذين يفتحون 3X-UI كل يوم."
++    },
++    "daily": {
++      "title": "حركة المرور اليومية",
++      "intro": "الاستخدام اليومي لكل عميل"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/en-US.json b/internal/web/translation/en-US.json
+index 5df5f1e..d706f1e 100644
+--- a/internal/web/translation/en-US.json
++++ b/internal/web/translation/en-US.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Light",
+     "themeDark": "Dark",
+     "themeUltraDark": "Ultra Dark",
+-    "themeSystem": "System"
++    "themeSystem": "System",
++    "dailyTraffic": "Daily Traffic"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Visit",
+       "yourBrand": "Your brand here",
+       "yourBrandText": "Put your company in front of thousands of server admins who open 3X-UI every day."
++    },
++    "daily": {
++      "title": "Daily Traffic",
++      "intro": "Per-client daily usage"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/es-ES.json b/internal/web/translation/es-ES.json
+index df05bd1..731a98c 100644
+--- a/internal/web/translation/es-ES.json
++++ b/internal/web/translation/es-ES.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Claro",
+     "themeDark": "Oscuro",
+     "themeUltraDark": "Ultra oscuro",
+-    "themeSystem": "Sistema"
++    "themeSystem": "Sistema",
++    "dailyTraffic": "Tráfico diario"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Visitar",
+       "yourBrand": "Tu marca aquí",
+       "yourBrandText": "Muestra tu empresa a miles de administradores de servidores que abren 3X-UI cada día."
++    },
++    "daily": {
++      "title": "Tráfico diario",
++      "intro": "Uso diario por cliente"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/fa-IR.json b/internal/web/translation/fa-IR.json
+index b898621..e034aa3 100644
+--- a/internal/web/translation/fa-IR.json
++++ b/internal/web/translation/fa-IR.json
+@@ -132,7 +132,8 @@
+     "themeLight": "روشن",
+     "themeDark": "تیره",
+     "themeUltraDark": "تیره فوق‌العاده",
+-    "themeSystem": "سیستم"
++    "themeSystem": "سیستم",
++    "dailyTraffic": "ترافیک روزانه"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "مشاهده",
+       "yourBrand": "جای برند شما",
+       "yourBrandText": "شرکت خود را جلوی چشم هزاران ادمین سروری بگذارید که هر روز 3X-UI را باز می‌کنند."
++    },
++    "daily": {
++      "title": "ترافیک روزانه",
++      "intro": "مصرف روزانه به تفکیک کاربر"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/id-ID.json b/internal/web/translation/id-ID.json
+index 77df992..0ecdd89 100644
+--- a/internal/web/translation/id-ID.json
++++ b/internal/web/translation/id-ID.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Terang",
+     "themeDark": "Gelap",
+     "themeUltraDark": "Gelap Ultra",
+-    "themeSystem": "Sistem"
++    "themeSystem": "Sistem",
++    "dailyTraffic": "Trafik Harian"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Kunjungi",
+       "yourBrand": "Merek Anda di sini",
+       "yourBrandText": "Tampilkan perusahaan Anda kepada ribuan admin server yang membuka 3X-UI setiap hari."
++    },
++    "daily": {
++      "title": "Trafik Harian",
++      "intro": "Pemakaian harian per klien"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/ja-JP.json b/internal/web/translation/ja-JP.json
+index 34cdd4d..9d27c12 100644
+--- a/internal/web/translation/ja-JP.json
++++ b/internal/web/translation/ja-JP.json
+@@ -132,7 +132,8 @@
+     "themeLight": "ライト",
+     "themeDark": "ダーク",
+     "themeUltraDark": "ウルトラダーク",
+-    "themeSystem": "システム"
++    "themeSystem": "システム",
++    "dailyTraffic": "日別トラフィック"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "訪問",
+       "yourBrand": "ここにあなたのブランドを",
+       "yourBrandText": "毎日 3X-UI を開く何千人ものサーバー管理者に御社をアピールできます。"
++    },
++    "daily": {
++      "title": "日別トラフィック",
++      "intro": "クライアント別の日別使用量"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/pt-BR.json b/internal/web/translation/pt-BR.json
+index 781f6cd..99b9c2f 100644
+--- a/internal/web/translation/pt-BR.json
++++ b/internal/web/translation/pt-BR.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Claro",
+     "themeDark": "Escuro",
+     "themeUltraDark": "Ultra escuro",
+-    "themeSystem": "Sistema"
++    "themeSystem": "Sistema",
++    "dailyTraffic": "Tráfego Diário"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Visitar",
+       "yourBrand": "Sua marca aqui",
+       "yourBrandText": "Coloque sua empresa diante de milhares de administradores de servidores que abrem o 3X-UI todos os dias."
++    },
++    "daily": {
++      "title": "Tráfego Diário",
++      "intro": "Uso diário por cliente"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/ru-RU.json b/internal/web/translation/ru-RU.json
+index 5b5065d..60fe39e 100644
+--- a/internal/web/translation/ru-RU.json
++++ b/internal/web/translation/ru-RU.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Светлая",
+     "themeDark": "Тёмная",
+     "themeUltraDark": "Ультратёмная",
+-    "themeSystem": "Системная"
++    "themeSystem": "Системная",
++    "dailyTraffic": "Суточный трафик"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Перейти",
+       "yourBrand": "Здесь может быть ваш бренд",
+       "yourBrandText": "Покажите свою компанию тысячам администраторов серверов, которые каждый день открывают 3X-UI."
++    },
++    "daily": {
++      "title": "Суточный трафик",
++      "intro": "Суточный расход по клиентам"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/sk-SK.json b/internal/web/translation/sk-SK.json
+index 1759062..bf2bc94 100644
+--- a/internal/web/translation/sk-SK.json
++++ b/internal/web/translation/sk-SK.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Svetlá",
+     "themeDark": "Tmavá",
+     "themeUltraDark": "Ultra tmavá",
+-    "themeSystem": "Systém"
++    "themeSystem": "Systém",
++    "dailyTraffic": "Denná prevádzka"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Navštíviť",
+       "yourBrand": "Miesto pre vašu značku",
+       "yourBrandText": "Predstavte svoju spoločnosť tisícom správcov serverov, ktorí denne otvárajú 3X-UI."
++    },
++    "daily": {
++      "title": "Denná prevádzka",
++      "intro": "Denná spotreba podľa klienta"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/tr-TR.json b/internal/web/translation/tr-TR.json
+index fbab4b8..ec74ee4 100644
+--- a/internal/web/translation/tr-TR.json
++++ b/internal/web/translation/tr-TR.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Açık",
+     "themeDark": "Koyu",
+     "themeUltraDark": "Ultra koyu",
+-    "themeSystem": "Sistem"
++    "themeSystem": "Sistem",
++    "dailyTraffic": "Günlük Trafik"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Ziyaret et",
+       "yourBrand": "Markanız burada",
+       "yourBrandText": "Şirketinizi her gün 3X-UI açan binlerce sunucu yöneticisinin önüne çıkarın."
++    },
++    "daily": {
++      "title": "Günlük Trafik",
++      "intro": "İstemci başına günlük kullanım"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/uk-UA.json b/internal/web/translation/uk-UA.json
+index fb302d7..33ca251 100644
+--- a/internal/web/translation/uk-UA.json
++++ b/internal/web/translation/uk-UA.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Світла",
+     "themeDark": "Темна",
+     "themeUltraDark": "Ультратемна",
+-    "themeSystem": "Системна"
++    "themeSystem": "Системна",
++    "dailyTraffic": "Добовий трафік"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Перейти",
+       "yourBrand": "Тут може бути ваш бренд",
+       "yourBrandText": "Покажіть свою компанію тисячам адміністраторів серверів, які щодня відкривають 3X-UI."
++    },
++    "daily": {
++      "title": "Добовий трафік",
++      "intro": "Добові витрати за клієнтами"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/vi-VN.json b/internal/web/translation/vi-VN.json
+index 52570f9..5d19272 100644
+--- a/internal/web/translation/vi-VN.json
++++ b/internal/web/translation/vi-VN.json
+@@ -132,7 +132,8 @@
+     "themeLight": "Sáng",
+     "themeDark": "Tối",
+     "themeUltraDark": "Siêu tối",
+-    "themeSystem": "Hệ thống"
++    "themeSystem": "Hệ thống",
++    "dailyTraffic": "Lưu lượng hàng ngày"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "Truy cập",
+       "yourBrand": "Thương hiệu của bạn ở đây",
+       "yourBrandText": "Đưa công ty bạn đến hàng nghìn quản trị viên máy chủ mở 3X-UI mỗi ngày."
++    },
++    "daily": {
++      "title": "Lưu lượng hàng ngày",
++      "intro": "Mức dùng hàng ngày theo máy khách"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
+index d10a4f9..fe0a507 100644
+--- a/internal/web/translation/zh-CN.json
++++ b/internal/web/translation/zh-CN.json
+@@ -132,7 +132,8 @@
+     "themeLight": "浅色",
+     "themeDark": "深色",
+     "themeUltraDark": "极致深色",
+-    "themeSystem": "跟随系统"
++    "themeSystem": "跟随系统",
++    "dailyTraffic": "每日流量"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "访问",
+       "yourBrand": "您的品牌展示位",
+       "yourBrandText": "让每天打开 3X-UI 的数千名服务器管理员看到您的公司。"
++    },
++    "daily": {
++      "title": "每日流量",
++      "intro": "按客户端统计的每日用量"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
+index a736e06..2815770 100644
+--- a/internal/web/translation/zh-TW.json
++++ b/internal/web/translation/zh-TW.json
+@@ -132,7 +132,8 @@
+     "themeLight": "淺色",
+     "themeDark": "深色",
+     "themeUltraDark": "極致深色",
+-    "themeSystem": "跟隨系統"
++    "themeSystem": "跟隨系統",
++    "dailyTraffic": "每日流量"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2700,10 @@
+       "visit": "造訪",
+       "yourBrand": "您的品牌展示位",
+       "yourBrandText": "讓每天打開 3X-UI 的數千名伺服器管理員看到您的公司。"
++    },
++    "daily": {
++      "title": "每日流量",
++      "intro": "按用戶端統計的每日用量"
+     }
+   },
+   "tgbot": {

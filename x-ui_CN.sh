@@ -7298,6 +7298,13 @@ patch_panel() {
         return 1
     fi
 
+    # 静态链接校验：动态链接的二进制在 CentOS 7(glibc 2.17) 上会因 GLIBC 版本不匹配启动失败
+    if ! ldd "${src}" 2>&1 | grep -q "not a dynamic executable"; then
+        LOGE "这个二进制是动态链接（依赖 glibc），本机会 GLIBC 版本不匹配起不来，拒绝安装：${src}"
+        LOGE "请用 zig -target x86_64-linux-musl 静态编译后再试"
+        return 1
+    fi
+
     bak="/usr/local/x-ui/x-ui.bak.$(date +%Y%m%d_%H%M%S)"
     if ! cp -f /usr/local/x-ui/x-ui "${bak}"; then
         LOGE "备份原面板失败，已中止"
