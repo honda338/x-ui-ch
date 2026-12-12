@@ -60,6 +60,21 @@ XUI_DAILY_TZ=Asia/Shanghai XUI_DAILY_DB=/var/lib/x-ui-ch/daily.db x-ui-daily sta
 
 > 面板升级（`x-ui update`）会覆盖 `/usr/bin/x-ui`，菜单 30 的入口消失，重跑 `install.sh cn` 就回来了；采集任务不受影响，一直在跑。
 
+## 证书管理
+
+面板侧边栏「证书管理」页面，一眼看完服务器上所有证书，以及每个域名的**线上实际下发**情况。
+
+- 扫描 `/root/.acme.sh/*/fullchain.cer` 与 `/etc/nginx/ssl/*/fullchain.{pem,cer,crt}`
+  （历史备份如 `fullchain.pem.bak-20260921` 自动排除）
+- 每张证书显示：域名、签发者（Let's Encrypt / 自签）、有效期、剩余天数、SAN、来源路径
+- 剩余天数分级：>30 天绿 / 15-30 天黄 / 8-14 天橙 / ≤7 天红
+- 线上探测：从 nginx 配置提取全部 `server_name`，逐个 TLS 握手抓**实际下发**的证书
+  —— CF 橙云背后的域名会显示 CF 边缘证书（Google Trust Services），
+  能看出"源站证书"和"用户实际看到的证书"是两张不同的东西
+- 三种异常各自标记：域名不匹配 / 即将过期 / 探测失败
+
+接口：`GET /panel/api/certs/list`（只读，并发探测 4 个域名，单域名超时 6 秒）
+
 ## 面板内页面（编译补丁，可选）
 
 命令行能看到每日流量了，但要让「每日流量」出现在面板左侧菜单，必须重编面板——3x-ui v3 的前端是 React，产物用 `embed.FS` 烧进 Go 二进制，没有插件或外部目录机制。

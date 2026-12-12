@@ -91,6 +91,7 @@ daily_collect() {
 
     now="$(date +%s)"
     day="$(today_str)"
+    hour="$(TZ="${XUI_DAILY_TZ}" date +'%F %H')"
 
     out="$(sql_exec 2>&1 <<SQL
 PRAGMA journal_mode=WAL;
@@ -107,6 +108,13 @@ CREATE TABLE IF NOT EXISTS state (
     down  INTEGER NOT NULL DEFAULT 0,
     ts    INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS hourly (
+    hour  TEXT    NOT NULL,
+    email TEXT    NOT NULL,
+    up    INTEGER NOT NULL DEFAULT 0,
+    down  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour, email)
+);
 ATTACH DATABASE '${db}' AS p;
 BEGIN IMMEDIATE;
 DROP TABLE IF EXISTS temp.ns;
@@ -119,6 +127,14 @@ INSERT INTO daily (day, email, up, down)
       FROM ns n JOIN state s ON s.email = n.email
      WHERE 1
     ON CONFLICT (day, email) DO UPDATE
+       SET up = up + excluded.up, down = down + excluded.down;
+INSERT INTO hourly (hour, email, up, down)
+    SELECT '${hour}', n.email,
+           CASE WHEN n.up   >= s.up   THEN n.up   - s.up   ELSE n.up   END,
+           CASE WHEN n.down >= s.down THEN n.down - s.down ELSE n.down END
+      FROM ns n JOIN state s ON s.email = n.email
+     WHERE 1
+    ON CONFLICT (hour, email) DO UPDATE
        SET up = up + excluded.up, down = down + excluded.down;
 INSERT INTO state (email, up, down, ts)
     SELECT email, up, down, ${now} FROM ns

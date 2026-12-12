@@ -1,0 +1,3040 @@
+diff --git a/.gitignore b/.gitignore
+index dc327b6..64d07b0 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -44,3 +44,12 @@ docker-compose.override.yml
+ 
+ # Ignore .env (Environment Variables) file
+ .env
++
++# local build toolchain / artifacts
++_tools/
++_gocache/
++x-ui-musl
++x-ui-linux
++x-ui-musl*
++x-ui-linux*
++xui-ch-dailypage-*.patch
+diff --git a/build.sh b/build.sh
+new file mode 100644
+index 0000000..31dabff
+--- /dev/null
++++ b/build.sh
+@@ -0,0 +1,44 @@
++#!/usr/bin/env bash
++# 一键编译 x-ui-ch 面板补丁二进制（Linux x86_64，musl 全静态）
++#
++#   ./build.sh          只编 Go（前端 dist 已存在时用这个）
++#   ./build.sh --fe     先编前端再编 Go（改了 tsx/css/i18n 必须用这个）
++#
++# 产物：./x-ui-musl  → scp 到服务器 /root/xui-patch/x-ui.bin.musl
++set -e
++
++cd "$(dirname "$0")"
++ROOT="$PWD"                      # MSYS 格式 /d/...  给 PATH
++WINROOT="$(pwd -W)"              # Windows 格式 D:/...  给 GOCACHE / CC
++
++echo "== root: $WINROOT"
++
++if [ "${1:-}" = "--fe" ]; then
++  echo "== 1/2 前端构建"
++  ( cd frontend && npm run build )
++fi
++
++echo "== 编译 Go（musl 静态）"
++export PATH="$ROOT/_tools/go/bin:$PATH"
++export GOPROXY=https://goproxy.cn,direct
++export GOCACHE="$WINROOT/_gocache"
++export GOOS=linux GOARCH=amd64 CGO_ENABLED=1
++
++ZIG="$WINROOT/_tools/zig/zig.exe"
++[ -x "$ROOT/_tools/zig/zig.exe" ] || { echo "缺少 zig: $ZIG"; exit 1; }
++
++CC="$ZIG cc -target x86_64-linux-musl" \
++  go build -trimpath -ldflags '-s -w -linkmode external -extldflags "-static"' \
++  -o x-ui-musl .
++
++echo "== 校验"
++ls -lh x-ui-musl
++printf 'ELF magic : '; head -c 4 x-ui-musl | od -An -tx1
++printf 'daily api : '; grep -ac 'panel/api/daily/traffic' x-ui-musl || true
++printf 'daily page: '; grep -ac 'DailyPage-' x-ui-musl || true
++printf 'sponsors  : '; grep -ac 'SponsorSlot' x-ui-musl || true   # 期望 0（已屏蔽）
++
++echo
++echo "部署："
++echo "  scp -C x-ui-musl hermes-vps:/root/xui-patch/x-ui.bin.musl"
++echo "  ssh hermes-vps  # 然后按 SKILL.md 里的替换+回滚步骤"
+diff --git a/deploy.sh b/deploy.sh
+new file mode 100644
+index 0000000..fca2528
+--- /dev/null
++++ b/deploy.sh
+@@ -0,0 +1,49 @@
++#!/usr/bin/env bash
++# 一键：编译 → 上传(IPv6直连) → 备份替换 → 重启 → 验证 → 失败自动回滚
++#   ./deploy.sh          只编 Go（没改前端）
++#   ./deploy.sh --fe     前端+Go（改了 tsx/css/i18n 用这个，也才多 3.5 秒）
++set -e
++cd "$(dirname "$0")"
++
++V6='2607:9d00:2000:204::67c3:909b'
++T0=$(date +%s)
++
++echo "== 1/4 编译"
++if [ "${1:-}" = "--fe" ]; then
++  ./build.sh --fe
++else
++  ./build.sh
++fi
++
++echo "== 2/4 上传（IPv6 直连）"
++time scp -6 -C -o StrictHostKeyChecking=no x-ui-musl "root@[$V6]:/root/xui-patch/x-ui.bin.incoming"
++
++echo "== 3/4 部署"
++ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
++set -e
++F=/root/xui-patch/x-ui.bin.incoming
++M=$(head -c 4 $F | od -An -tx1 | tr -d ' \n')
++[ "$M" = "7f454c46" ] || { echo "!! 不是 ELF ($M)，中止"; exit 1; }
++grep -aq 'panel/api/daily/traffic' $F || { echo "!! 缺 daily 接口，中止"; exit 1; }
++TS=$(date +%Y%m%d_%H%M%S)
++cp -f /usr/local/x-ui/x-ui /usr/local/x-ui/x-ui.bak.$TS
++cp -f $F /usr/local/x-ui/x-ui && chmod 755 /usr/local/x-ui/x-ui
++mv -f $F /root/xui-patch/x-ui.bin            # 同步补丁源
++systemctl restart x-ui
++sleep 10
++if ! systemctl is-active --quiet x-ui; then
++  echo "!! 启动失败，回滚"
++  systemctl status x-ui --no-pager -n 5 2>&1 | tail -5
++  cp -f /usr/local/x-ui/x-ui.bak.$TS /usr/local/x-ui/x-ui
++  systemctl restart x-ui; sleep 6
++  systemctl is-active x-ui && echo "已回滚到 $TS"
++  exit 1
++fi
++ls -1t /usr/local/x-ui/x-ui.bak.* 2>/dev/null | tail -n +3 | xargs -r rm -f
++echo "OK active  备份=x-ui.bak.$TS"
++REMOTE
++
++echo "== 4/4 验证"
++ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" "curl -sk -o /dev/null -w 'panel %{http_code}\n' --max-time 8 https://127.0.0.1:2087/heat/; grep -ac 'DailyPage-' /usr/local/x-ui/x-ui | xargs echo 'DailyPage chunks:'"
++
++echo "== 总耗时 $(( $(date +%s) - T0 )) 秒"
+diff --git a/frontend/src/pages/certs/CertsPage.css b/frontend/src/pages/certs/CertsPage.css
+new file mode 100644
+index 0000000..78c1849
+--- /dev/null
++++ b/frontend/src/pages/certs/CertsPage.css
+@@ -0,0 +1,318 @@
++/* 证书管理页 —— 结构对齐 DailyPage（.daily-inner 那一套） */
++
++.certs-page .certs-inner {
++  max-width: 1180px;
++  margin: 0 auto;
++  padding: 18px 20px 40px;
++}
++
++.certs-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 14px;
++}
++
++.certs-title {
++  margin-bottom: 2px !important;
++}
++
++/* ---------- 顶部统计 ---------- */
++.certs-stats {
++  display: grid;
++  grid-template-columns: repeat(4, 1fr);
++  gap: 10px;
++  margin-bottom: 18px;
++}
++
++.certs-stat :where(.ant-card-body) {
++  padding: 12px 14px;
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++
++.certs-stat-k {
++  font-size: 11.5px;
++  opacity: 0.6;
++}
++
++.certs-stat-v {
++  font-size: 24px;
++  font-weight: 700;
++  line-height: 1.2;
++  font-variant-numeric: tabular-nums;
++}
++
++.certs-stat-v.ok {
++  color: #22c55e;
++}
++
++.certs-stat-v.warn {
++  color: #f59e0b;
++}
++
++.certs-stat-v.hot {
++  color: #fb923c;
++}
++
++.certs-stat-v.bad {
++  color: #ef4444;
++}
++
++.certs-stat-d {
++  font-size: 11px;
++  opacity: 0.55;
++}
++
++.certs-stat-d.warn {
++  color: #f59e0b;
++  opacity: 1;
++}
++
++/* ---------- 分区标题 ---------- */
++.certs-section-title {
++  font-size: 13.5px;
++  font-weight: 650;
++  margin: 18px 2px 10px;
++  display: flex;
++  align-items: baseline;
++  gap: 10px;
++  flex-wrap: wrap;
++}
++
++.certs-section-sub {
++  font-size: 11.5px;
++  font-weight: 400;
++  opacity: 0.55;
++}
++
++/* ---------- 证书卡片 ---------- */
++.certs-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
++  gap: 12px;
++}
++
++.certs-card {
++  border-left: 3px solid #22c55e;
++  transition: transform 0.12s ease, box-shadow 0.12s ease;
++}
++
++.certs-card:hover {
++  transform: translateY(-1px);
++  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
++}
++
++.certs-card.lv-warn {
++  border-left-color: #f59e0b;
++}
++
++.certs-card.lv-hot {
++  border-left-color: #fb923c;
++}
++
++.certs-card.lv-bad {
++  border-left-color: #ef4444;
++}
++
++.certs-card :where(.ant-card-body) {
++  padding: 13px 15px 12px;
++}
++
++.certs-card-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px;
++  margin-bottom: 8px;
++}
++
++.certs-domain {
++  font-size: 14.5px;
++  font-weight: 650;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.certs-badge {
++  flex: none;
++  font-size: 11px;
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: rgba(34, 197, 94, 0.16);
++  color: #22c55e;
++  font-weight: 600;
++}
++
++.certs-badge.warn {
++  background: rgba(245, 158, 11, 0.16);
++  color: #f59e0b;
++}
++
++.certs-badge.hot {
++  background: rgba(251, 146, 60, 0.16);
++  color: #fb923c;
++}
++
++.certs-badge.bad {
++  background: rgba(239, 68, 68, 0.16);
++  color: #ef4444;
++}
++
++.certs-countdown {
++  display: flex;
++  align-items: baseline;
++  gap: 6px;
++  margin-bottom: 6px;
++}
++
++.certs-days {
++  font-size: 30px;
++  font-weight: 750;
++  line-height: 1;
++  font-variant-numeric: tabular-nums;
++  color: #22c55e;
++}
++
++.certs-days.warn {
++  color: #f59e0b;
++}
++
++.certs-days.hot {
++  color: #fb923c;
++}
++
++.certs-days.bad {
++  color: #ef4444;
++}
++
++.certs-countdown em {
++  font-style: normal;
++  font-size: 12px;
++  opacity: 0.6;
++}
++
++.certs-card-meta {
++  margin-top: 9px;
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  font-size: 12px;
++}
++
++.certs-card-meta > div {
++  display: flex;
++  align-items: baseline;
++  gap: 8px;
++  min-width: 0;
++}
++
++.certs-mk {
++  flex: none;
++  width: 44px;
++  font-size: 11px;
++  opacity: 0.5;
++}
++
++.certs-mono {
++  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
++  font-size: 11.5px;
++}
++
++.certs-path {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  opacity: 0.75;
++}
++
++.certs-sans {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  opacity: 0.75;
++}
++
++.certs-selfsign {
++  margin-left: 6px;
++  font-size: 10px;
++  line-height: 16px;
++  padding: 0 6px;
++}
++
++/* ---------- 探测表 ---------- */
++.certs-table-card :where(.ant-card-body) {
++  padding: 4px 8px;
++}
++
++.certs-live-cell {
++  display: flex;
++  flex-direction: column;
++  gap: 1px;
++  min-width: 0;
++}
++
++.certs-live-cell .certs-sans {
++  font-size: 10.5px;
++  opacity: 0.55;
++}
++
++.certs-exp {
++  display: flex;
++  align-items: baseline;
++  gap: 8px;
++}
++
++.certs-exp-date {
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++  opacity: 0.8;
++}
++
++.certs-exp-days {
++  font-size: 12px;
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++  color: #22c55e;
++}
++
++.certs-exp-days.warn {
++  color: #f59e0b;
++}
++
++.certs-exp-days.hot {
++  color: #fb923c;
++}
++
++.certs-exp-days.bad {
++  color: #ef4444;
++}
++
++.certs-dim {
++  font-size: 11.5px;
++  opacity: 0.5;
++  word-break: break-all;
++}
++
++/* ---------- 深色模式微调 ---------- */
++.certs-page.is-dark .certs-domain,
++.certs-page.is-ultra .certs-domain {
++  color: #e2e8f0;
++}
++
++.certs-page.is-ultra .certs-card {
++  background: rgba(30, 41, 59, 0.5);
++}
++
++@media (max-width: 760px) {
++  .certs-stats {
++    grid-template-columns: repeat(2, 1fr);
++  }
++
++  .certs-grid {
++    grid-template-columns: 1fr;
++  }
++}
+diff --git a/frontend/src/pages/certs/CertsPage.tsx b/frontend/src/pages/certs/CertsPage.tsx
+new file mode 100644
+index 0000000..c81cd9c
+--- /dev/null
++++ b/frontend/src/pages/certs/CertsPage.tsx
+@@ -0,0 +1,315 @@
++import { useEffect, useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Card, ConfigProvider, Empty, Layout, Progress, Spin, Table, Tag, Typography } from 'antd';
++import type { ColumnsType } from 'antd/es/table';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './CertsPage.css';
++
++interface CertEntry {
++  domain: string;
++  sans: string[] | null;
++  issuer: string;
++  notBefore: number;
++  notAfter: number;
++  daysLeft: number;
++  serial: string;
++  sourcePath: string;
++  kind: string;
++  selfSigned: boolean;
++}
++
++interface ProbeEntry {
++  host: string;
++  ok: boolean;
++  error?: string;
++  domain: string;
++  sans: string[] | null;
++  issuer: string;
++  notAfter: number;
++  daysLeft: number;
++  matched: boolean;
++}
++
++interface CertsPayload {
++  certs: CertEntry[];
++  probes: ProbeEntry[];
++  generatedAt: number;
++}
++
++type Level = 'ok' | 'warn' | 'hot' | 'bad';
++
++function levelOf(daysLeft: number): Level {
++  if (daysLeft < 0) return 'bad';
++  if (daysLeft <= 7) return 'bad';
++  if (daysLeft <= 14) return 'hot';
++  if (daysLeft <= 30) return 'warn';
++  return 'ok';
++}
++
++const LEVEL_TEXT: Record<Level, string> = {
++  ok: '正常',
++  warn: '关注',
++  hot: '临期',
++  bad: '紧急',
++};
++
++/** 证书有效期一般是 90 天，用 90 作进度基准 */
++const CERT_LIFESPAN_DAYS = 90;
++
++function fmtDate(unix: number): string {
++  if (!unix) return '—';
++  const d = new Date(unix * 1000);
++  const p = (n: number) => String(n).padStart(2, '0');
++  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
++}
++
++export default function CertsPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [payload, setPayload] = useState<CertsPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++
++  useEffect(() => {
++    let alive = true;
++    HttpUtil.get<CertsPayload>('/panel/api/certs/list', undefined, { silent: true })
++      .then((msg) => {
++        if (!alive) return;
++        if (msg?.success && msg.obj) {
++          setPayload(msg.obj);
++        } else {
++          setPayload({ certs: [], probes: [], generatedAt: 0 });
++        }
++      })
++      .catch(() => {
++        if (alive) setPayload({ certs: [], probes: [], generatedAt: 0 });
++      })
++      .finally(() => {
++        if (alive) setLoading(false);
++      });
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  const certs = payload?.certs ?? [];
++  const probes = payload?.probes ?? [];
++
++  const urgent = useMemo(() => {
++    if (!certs.length) return null;
++    return certs.reduce((min, c) => (c.daysLeft < min.daysLeft ? c : min), certs[0]);
++  }, [certs]);
++
++  const mismatchCount = probes.filter((p) => p.ok && !p.matched).length;
++  const failCount = probes.filter((p) => !p.ok).length;
++  const expiringSoon = certs.filter((c) => c.daysLeft <= 30).length;
++
++  const pageClass = ['certs-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  const probeColumns: ColumnsType<ProbeEntry> = [
++    {
++      title: '域名',
++      dataIndex: 'host',
++      key: 'host',
++      width: 210,
++      render: (v: string) => <span className="certs-mono">{v}</span>,
++    },
++    {
++      title: '线上证书',
++      key: 'live',
++      render: (_: unknown, r: ProbeEntry) => {
++        if (!r.ok) return <Tag color="default">无法连接</Tag>;
++        return (
++          <div className="certs-live-cell">
++            <span className="certs-mono">{r.domain}</span>
++            {r.sans && r.sans.length > 0 && (
++              <span className="certs-sans" title={r.sans.join(', ')}>
++                SAN: {r.sans.slice(0, 2).join(', ')}
++                {r.sans.length > 2 ? ` +${r.sans.length - 2}` : ''}
++              </span>
++            )}
++          </div>
++        );
++      },
++    },
++    {
++      title: '签发者',
++      dataIndex: 'issuer',
++      key: 'issuer',
++      width: 170,
++      render: (v: string, r: ProbeEntry) => (r.ok ? v : '—'),
++    },
++    {
++      title: '到期',
++      key: 'expiry',
++      width: 190,
++      render: (_: unknown, r: ProbeEntry) => {
++        if (!r.ok) return <span className="certs-dim">{r.error || '—'}</span>;
++        const lv = levelOf(r.daysLeft);
++        return (
++          <div className="certs-exp">
++            <span className="certs-exp-date">{fmtDate(r.notAfter)}</span>
++            <span className={`certs-exp-days ${lv}`}>{r.daysLeft} 天</span>
++          </div>
++        );
++      },
++    },
++    {
++      title: '状态',
++      key: 'status',
++      width: 120,
++      render: (_: unknown, r: ProbeEntry) => {
++        if (!r.ok) return <Tag color="default">探测失败</Tag>;
++        if (!r.matched) return <Tag color="red">域名不匹配</Tag>;
++        if (r.daysLeft <= 7) return <Tag color="red">即将过期</Tag>;
++        if (r.daysLeft <= 30) return <Tag color="orange">临期</Tag>;
++        return <Tag color="green">正常</Tag>;
++      },
++    },
++  ];
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="certs-inner">
++              <div className="certs-header">
++                <div>
++                  <Typography.Title level={3} className="certs-title">
++                    {t('pages.certs.title', '证书管理')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    服务器上所有证书文件 + 每个域名的线上实际下发情况
++                  </Typography.Text>
++                </div>
++              </div>
++
++              <Spin spinning={loading} delay={150}>
++                {!loading && !certs.length ? (
++                  <Empty description="未找到证书文件" />
++                ) : (
++                  <>
++                    <div className="certs-stats">
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">证书文件</span>
++                        <span className="certs-stat-v">{certs.length}</span>
++                        <span className="certs-stat-d">去重后（按序列号）</span>
++                      </Card>
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">最快到期</span>
++                        <span className={`certs-stat-v ${urgent ? levelOf(urgent.daysLeft) : ''}`}>
++                          {urgent ? `${urgent.daysLeft} 天` : '—'}
++                        </span>
++                        <span className="certs-stat-d">{urgent?.domain ?? '—'}</span>
++                      </Card>
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">30 天内到期</span>
++                        <span className={`certs-stat-v ${expiringSoon ? 'warn' : ''}`}>{expiringSoon}</span>
++                        <span className="certs-stat-d">需要提前续期</span>
++                      </Card>
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">探测域名</span>
++                        <span className="certs-stat-v">{probes.length}</span>
++                        <span className={`certs-stat-d ${mismatchCount || failCount ? 'warn' : ''}`}>
++                          {mismatchCount ? `${mismatchCount} 个不匹配` : ''}
++                          {mismatchCount && failCount ? ' · ' : ''}
++                          {failCount ? `${failCount} 个失败` : ''}
++                          {!mismatchCount && !failCount ? '全部正常' : ''}
++                        </span>
++                      </Card>
++                    </div>
++
++                    <div className="certs-section-title">证书文件</div>
++                    <div className="certs-grid">
++                      {certs.map((c) => {
++                        const lv = levelOf(c.daysLeft);
++                        const elapsed = Math.max(
++                          0,
++                          Math.min(100, ((CERT_LIFESPAN_DAYS - c.daysLeft) / CERT_LIFESPAN_DAYS) * 100),
++                        );
++                        return (
++                          <Card size="small" key={c.serial} className={`certs-card lv-${lv}`}>
++                            <div className="certs-card-head">
++                              <span className="certs-domain" title={c.sourcePath}>
++                                {c.domain}
++                              </span>
++                              <span className={`certs-badge ${lv}`}>{LEVEL_TEXT[lv]}</span>
++                            </div>
++                            <div className="certs-countdown">
++                              <span className={`certs-days ${lv}`}>{c.daysLeft < 0 ? '已过期' : c.daysLeft}</span>
++                              {c.daysLeft >= 0 && <em>天后到期</em>}
++                            </div>
++                            <Progress
++                              percent={elapsed}
++                              showInfo={false}
++                              strokeColor={
++                                lv === 'bad' ? '#ef4444' : lv === 'hot' ? '#fb923c' : lv === 'warn' ? '#f59e0b' : '#22c55e'
++                              }
++                              trailColor="rgba(148,163,184,.18)"
++                              size="small"
++                            />
++                            <div className="certs-card-meta">
++                              <div>
++                                <span className="certs-mk">签发者</span>
++                                <span>{c.issuer}</span>
++                                {c.selfSigned && <Tag className="certs-selfsign">自签</Tag>}
++                              </div>
++                              <div>
++                                <span className="certs-mk">有效期</span>
++                                <span>
++                                  {fmtDate(c.notBefore)} → {fmtDate(c.notAfter)}
++                                </span>
++                              </div>
++                              <div>
++                                <span className="certs-mk">来源</span>
++                                <span className="certs-mono certs-path" title={c.sourcePath}>
++                                  {c.sourcePath}
++                                </span>
++                              </div>
++                              {c.sans && c.sans.length > 0 && (
++                                <div>
++                                  <span className="certs-mk">SAN</span>
++                                  <span className="certs-sans" title={c.sans.join(', ')}>
++                                    {c.sans.slice(0, 3).join(', ')}
++                                    {c.sans.length > 3 ? ` +${c.sans.length - 3}` : ''}
++                                  </span>
++                                </div>
++                              )}
++                            </div>
++                          </Card>
++                        );
++                      })}
++                    </div>
++
++                    <div className="certs-section-title">
++                      线上实际证书
++                      <span className="certs-section-sub">
++                        从服务器直接 TLS 握手抓取，能看出 CF 代理后真实下发的是哪张
++                      </span>
++                    </div>
++                    <Card size="small" className="certs-table-card">
++                      <Table<ProbeEntry>
++                        rowKey="host"
++                        size="small"
++                        pagination={false}
++                        columns={probeColumns}
++                        dataSource={probes}
++                        scroll={{ x: 900 }}
++                      />
++                    </Card>
++                  </>
++                )}
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++    </ConfigProvider>
++  );
++}
+diff --git a/frontend/src/pages/daily/DailyPage.css b/frontend/src/pages/daily/DailyPage.css
+new file mode 100644
+index 0000000..fe29128
+--- /dev/null
++++ b/frontend/src/pages/daily/DailyPage.css
+@@ -0,0 +1,559 @@
++.daily-page .daily-inner {
++  padding: 20px 24px 28px;
++  max-width: 1180px;
++  margin: 0 auto;
++}
++
++.daily-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 16px;
++  flex-wrap: wrap;
++}
++
++.daily-title {
++  margin: 0 0 4px !important;
++}
++
++.daily-cards {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 12px;
++  margin-bottom: 14px;
++}
++
++.daily-card :where(.ant-card-body) {
++  padding: 14px 16px 13px;
++}
++
++.daily-k {
++  display: block;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-v {
++  display: block;
++  margin-top: 6px;
++  font-size: 25px;
++  font-weight: 650;
++  letter-spacing: -0.8px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.15;
++}
++
++.daily-v em {
++  font-size: 12px;
++  font-weight: 500;
++  font-style: normal;
++  opacity: 0.55;
++  margin-left: 4px;
++  letter-spacing: 0;
++}
++
++.daily-d {
++  display: inline-block;
++  margin-top: 5px;
++  font-size: 12px;
++  opacity: 0.62;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-d b {
++  font-weight: 600;
++}
++
++.daily-d.worse b {
++  color: #ef4444;
++}
++
++.daily-d.better b {
++  color: #22c55e;
++}
++
++.daily-chart-card :where(.ant-card-body) {
++  padding: 8px 8px 2px;
++}
++
++.daily-svg {
++  display: block;
++  width: 100%;
++  height: auto;
++  overflow: visible;
++}
++
++.daily-grid {
++  stroke: currentColor;
++  stroke-opacity: 0.14;
++  stroke-dasharray: 2 4;
++}
++
++.daily-axl {
++  fill: currentColor;
++  fill-opacity: 0.55;
++  font-size: 10.5px;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-val {
++  fill: currentColor;
++  fill-opacity: 0.9;
++  font-size: 10.5px;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-bar {
++  cursor: pointer;
++  opacity: 0.92;
++  transition: opacity 0.13s ease;
++}
++
++.daily-bar.is-dim {
++  opacity: 0.14;
++}
++
++.daily-bar.is-focus {
++  opacity: 1;
++}
++
++.daily-legend {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 18px;
++  padding: 12px 4px 0;
++  font-size: 13px;
++}
++
++.daily-lg {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  cursor: pointer;
++  user-select: none;
++  padding: 2px 5px;
++  border-radius: 5px;
++  transition: background 0.12s ease, opacity 0.12s ease;
++}
++
++.daily-lg:hover {
++  background: rgba(127, 127, 127, 0.1);
++}
++
++.daily-lg.off {
++  opacity: 0.35;
++  text-decoration: line-through;
++}
++
++.daily-lg i {
++  width: 9px;
++  height: 9px;
++  border-radius: 2.5px;
++  display: block;
++  flex: 0 0 auto;
++}
++
++.daily-lg b {
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-pct {
++  opacity: 0.55;
++  font-variant-numeric: tabular-nums;
++}
++
++@media (max-width: 720px) {
++  .daily-cards {
++    grid-template-columns: 1fr;
++  }
++
++  .daily-page .daily-inner {
++    padding: 14px 12px 22px;
++  }
++}
++
++/* ---------- 套餐用量卡 ---------- */
++.daily-plan-card {
++  margin-bottom: 10px;
++}
++
++.daily-plan-card :where(.ant-card-body) {
++  padding: 14px 16px 12px;
++}
++
++.daily-plan-top {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 12px;
++  flex-wrap: wrap;
++}
++
++.daily-plan-k {
++  display: block;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-plan-v {
++  display: block;
++  margin-top: 4px;
++  font-size: 30px;
++  font-weight: 700;
++  letter-spacing: -1px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.1;
++}
++
++.daily-plan-v em {
++  font-size: 13px;
++  font-weight: 500;
++  font-style: normal;
++  opacity: 0.55;
++  margin-left: 5px;
++  letter-spacing: 0;
++}
++
++.daily-badge {
++  font-size: 11.5px;
++  padding: 3px 9px;
++  border-radius: 20px;
++  font-weight: 600;
++}
++
++.daily-badge.ok {
++  background: rgba(34, 197, 94, 0.14);
++  color: #22c55e;
++}
++
++.daily-badge.warn {
++  background: rgba(245, 158, 11, 0.16);
++  color: #f59e0b;
++}
++
++.daily-badge.bad {
++  background: rgba(239, 68, 68, 0.16);
++  color: #ef4444;
++}
++
++.daily-track {
++  position: relative;
++  height: 12px;
++  border-radius: 6px;
++  background: rgba(127, 127, 127, 0.12);
++  margin: 13px 0 10px;
++  overflow: hidden;
++}
++
++.daily-track-fill {
++  position: absolute;
++  inset: 0 auto 0 0;
++  border-radius: 6px;
++  min-width: 3px;
++}
++
++.daily-track-fill.ok {
++  background: linear-gradient(90deg, #22c55e, #4ade80);
++}
++
++.daily-track-fill.warn {
++  background: linear-gradient(90deg, #f59e0b, #fbbf24);
++}
++
++.daily-track-fill.bad {
++  background: linear-gradient(90deg, #ef4444, #f87171);
++}
++
++.daily-track-ghost {
++  position: absolute;
++  inset: 0 auto 0 0;
++  border-radius: 6px;
++  background: repeating-linear-gradient(
++    45deg,
++    rgba(127, 127, 127, 0.45) 0 5px,
++    transparent 5px 10px
++  );
++}
++
++.daily-track-mark {
++  position: absolute;
++  top: -3px;
++  bottom: -3px;
++  width: 2px;
++  background: currentColor;
++  opacity: 0.45;
++  border-radius: 2px;
++}
++
++.daily-plan-foot {
++  display: flex;
++  gap: 22px;
++  flex-wrap: wrap;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-plan-foot b {
++  opacity: 1;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++
++/* ---------- 日历热力图 ---------- */
++.daily-cal-card {
++  margin-bottom: 10px;
++}
++
++.daily-cal-card :where(.ant-card-body) {
++  padding: 12px 12px 14px;
++}
++
++.daily-cal-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin: 0 4px 12px;
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.daily-cal-legend {
++  display: flex;
++  align-items: center;
++  gap: 4px;
++  font-size: 11px;
++  font-weight: 400;
++  opacity: 0.62;
++}
++
++.daily-cal-legend i {
++  width: 12px;
++  height: 12px;
++  border-radius: 3px;
++  display: block;
++}
++
++.daily-cal-sw0 {
++  background: rgba(127, 127, 127, 0.12);
++}
++
++.daily-cal {
++  display: grid;
++  grid-template-columns: repeat(7, minmax(0, 1fr));
++  gap: 6px;
++  padding: 0 4px;
++}
++
++.daily-cal-h {
++  font-size: 11px;
++  opacity: 0.55;
++  text-align: center;
++  padding-bottom: 2px;
++}
++
++.daily-hcell {
++  border-radius: 8px;
++  padding: 6px 8px 7px;
++  min-height: 52px;
++  background: rgba(127, 127, 127, 0.08);
++  transition:
++    transform 0.1s ease,
++    box-shadow 0.1s ease;
++}
++
++.daily-hcell.on:hover {
++  transform: translateY(-1px);
++  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
++}
++
++.daily-hcell-d {
++  font-size: 11.5px;
++  font-weight: 600;
++  opacity: 0.85;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hcell-v {
++  display: block;
++  margin-top: 3px;
++  font-size: 11px;
++  font-variant-numeric: tabular-nums;
++  opacity: 0.9;
++}
++
++.daily-hcell.peak .daily-hcell-d::after {
++  content: " ▲";
++  font-size: 9px;
++  opacity: 0.8;
++}
++
++@media (max-width: 720px) {
++  .daily-cal {
++    gap: 4px;
++  }
++
++  .daily-hcell {
++    min-height: 44px;
++    padding: 4px 5px 5px;
++  }
++
++  .daily-hcell-v {
++    font-size: 10px;
++  }
++}
++
++/* ---------- 每日配额线 ---------- */
++.daily-quota-line {
++  stroke: #f59e0b;
++  stroke-width: 1.2;
++  stroke-dasharray: 5 4;
++  opacity: 0.75;
++}
++
++.daily-quota-label {
++  fill: #f59e0b;
++  font-size: 10px;
++  opacity: 0.85;
++}
++
++.daily-val.is-over {
++  fill: #ef4444;
++}
++
++/* ---------- 时段分布 ---------- */
++.daily-hour-card {
++  margin-bottom: 10px;
++}
++
++.daily-hour-card :where(.ant-card-body) {
++  padding: 12px 14px 6px;
++}
++
++.daily-hour-head {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 12px;
++  flex-wrap: wrap;
++  margin-bottom: 10px;
++}
++
++.daily-hour-head > span:first-child {
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.daily-hour-sub {
++  font-size: 11.5px;
++  opacity: 0.62;
++}
++
++.daily-hour-bars {
++  display: grid;
++  grid-template-columns: repeat(24, 1fr);
++  gap: 3px;
++  align-items: end;
++  height: 110px;
++  padding: 0 2px;
++}
++
++.daily-hour-col {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  justify-content: flex-end;
++  height: 100%;
++  gap: 4px;
++}
++
++.daily-hour-bar {
++  width: 100%;
++  border-radius: 3px 3px 1px 1px;
++  background: rgba(236, 72, 153, 0.55);
++  min-height: 2px;
++  transition: background 0.12s ease;
++}
++
++.daily-hour-col:hover .daily-hour-bar {
++  background: rgba(236, 72, 153, 0.95);
++}
++
++.daily-hour-bar.peak {
++  background: #ec4899;
++  box-shadow: 0 0 8px rgba(236, 72, 153, 0.5);
++}
++
++.daily-hour-x {
++  font-size: 9.5px;
++  opacity: 0.5;
++  font-variant-numeric: tabular-nums;
++  height: 12px;
++  line-height: 12px;
++}
++
++/* ---------- 服务器健康 ---------- */
++.daily-health-card {
++  margin-bottom: 10px;
++}
++
++.daily-health-card :where(.ant-card-body) {
++  padding: 12px 14px 13px;
++}
++
++.daily-health-head {
++  font-size: 13px;
++  font-weight: 600;
++  margin-bottom: 10px;
++}
++
++.daily-health-grid {
++  display: grid;
++  grid-template-columns: repeat(4, 1fr);
++  gap: 12px;
++}
++
++.daily-health-item {
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++}
++
++.daily-hk {
++  font-size: 11.5px;
++  opacity: 0.6;
++}
++
++.daily-hv {
++  font-size: 17px;
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hd {
++  font-size: 11px;
++  opacity: 0.55;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hd.warn {
++  color: #f59e0b;
++  opacity: 1;
++}
++
++.daily-hd.bad {
++  color: #ef4444;
++  opacity: 1;
++}
++
++@media (max-width: 720px) {
++  .daily-health-grid {
++    grid-template-columns: repeat(2, 1fr);
++  }
++
++  .daily-hour-bars {
++    height: 80px;
++  }
++}
+diff --git a/frontend/src/pages/daily/DailyPage.tsx b/frontend/src/pages/daily/DailyPage.tsx
+new file mode 100644
+index 0000000..39f46ff
+--- /dev/null
++++ b/frontend/src/pages/daily/DailyPage.tsx
+@@ -0,0 +1,688 @@
++import { useEffect, useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Card, ConfigProvider, Empty, Layout, Segmented, Spin, Typography } from 'antd';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './DailyPage.css';
++
++interface DailyRow {
++  day: string;
++  email: string;
++  up: number;
++  down: number;
++}
++
++interface DailyHourlyRow {
++  hour: string;
++  email: string;
++  up: number;
++  down: number;
++}
++
++interface DailyPayload {
++  rows: DailyRow[];
++  hourly?: DailyHourlyRow[];
++  dbPath: string;
++  available: boolean;
++  error?: string;
++  generatedAt: number;
++}
++
++interface CertInfo {
++  domain: string;
++  notAfter: number;
++  daysLeft: number;
++}
++
++interface HealthPayload {
++  diskTotal: number;
++  diskFree: number;
++  memTotal: number;
++  memAvail: number;
++  load1: number;
++  load5: number;
++  load15: number;
++  uptimeSec: number;
++  certs: CertInfo[];
++}
++
++type Granularity = 'day' | 'week' | 'month';
++
++interface Bucket {
++  key: string;
++  label: string;
++  total: number;
++  parts: Record<string, { up: number; down: number; total: number }>;
++}
++
++const GIB = 1024 ** 3;
++const PALETTE = ['#ec4899', '#38bdf8', '#f59e0b', '#a3e635', '#a78bfa', '#fb923c', '#f43f5e', '#2dd4bf'];
++/** 套餐月流量上限（TB） */
++const PLAN_TB = 2;
++const PLAN_BYTES = PLAN_TB * 1024 * GIB;
++/** 每人每日流量配额（GB），柱顶合计超过 配额×人数 时标红 */
++const DAILY_QUOTA_GB = 20;
++const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
++
++const gb = (bytes: number): string => (bytes / GIB).toFixed(2);
++
++function ymd(d: Date): string {
++  const m = String(d.getMonth() + 1).padStart(2, '0');
++  const day = String(d.getDate()).padStart(2, '0');
++  return `${d.getFullYear()}-${m}-${day}`;
++}
++
++function niceScale(rawMax: number, ticks: number): { step: number; max: number } {
++  const raw = rawMax / ticks;
++  const exp = Math.floor(Math.log10(raw || 1));
++  const f = raw / Math.pow(10, exp);
++  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
++  const step = nf * Math.pow(10, exp);
++  return { step, max: step * ticks };
++}
++
++function bucketize(rows: DailyRow[], emails: string[], mode: Granularity): Bucket[] {
++  const map = new Map<string, Bucket>();
++
++  rows.forEach((r) => {
++    const dt = new Date(`${r.day}T00:00:00`);
++    let key: string;
++    let label: string;
++    if (mode === 'day') {
++      key = r.day;
++      label = r.day.slice(5).replace('-', '/');
++    } else if (mode === 'week') {
++      const dow = (dt.getDay() + 6) % 7;
++      const mon = new Date(dt);
++      mon.setDate(dt.getDate() - dow);
++      key = ymd(mon);
++      label = key.slice(5).replace('-', '/');
++    } else {
++      key = r.day.slice(0, 7);
++      label = `${Number(key.slice(5))}月`;
++    }
++    if (!map.has(key)) {
++      const parts: Bucket['parts'] = {};
++      emails.forEach((e) => {
++        parts[e] = { up: 0, down: 0, total: 0 };
++      });
++      map.set(key, { key, label, total: 0, parts });
++    }
++    const bucket = map.get(key);
++    if (!bucket) return;
++    if (!bucket.parts[r.email]) {
++      bucket.parts[r.email] = { up: 0, down: 0, total: 0 };
++    }
++    const p = bucket.parts[r.email];
++    p.up += r.up;
++    p.down += r.down;
++    p.total = p.up + p.down;
++  });
++
++  return [...map.values()]
++    .sort((a, b) => (a.key < b.key ? -1 : 1))
++    .map((b) => {
++      b.total = emails.reduce((s, e) => s + (b.parts[e]?.total ?? 0), 0);
++      return b;
++    });
++}
++
++export default function DailyPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [payload, setPayload] = useState<DailyPayload | null>(null);
++  const [health, setHealth] = useState<HealthPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [range, setRange] = useState<Granularity>('day');
++  const [hidden, setHidden] = useState<string[]>([]);
++  const [focus, setFocus] = useState<string | null>(null);
++
++  useEffect(() => {
++    let alive = true;
++    HttpUtil.get<DailyPayload>('/panel/api/daily/traffic', undefined, { silent: true })
++      .then((msg) => {
++        if (!alive) return;
++        if (msg?.success && msg.obj) {
++          setPayload(msg.obj);
++        } else {
++          setPayload({ rows: [], dbPath: '', available: false, error: msg?.msg || 'load failed', generatedAt: 0 });
++        }
++      })
++      .catch(() => {
++        if (alive) setPayload({ rows: [], dbPath: '', available: false, error: 'network error', generatedAt: 0 });
++      })
++      .finally(() => {
++        if (alive) setLoading(false);
++      });
++
++    HttpUtil.get<HealthPayload>('/panel/api/daily/health', undefined, { silent: true })
++      .then((msg) => {
++        if (alive && msg?.success && msg.obj) setHealth(msg.obj);
++      })
++      .catch(() => undefined);
++
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  const emails = useMemo(() => {
++    const set = new Set<string>();
++    (payload?.rows ?? []).forEach((r) => set.add(r.email));
++    return [...set].sort();
++  }, [payload]);
++
++  const visible = useMemo(() => emails.filter((e) => !hidden.includes(e)), [emails, hidden]);
++  const colorOf = (email: string): string => PALETTE[Math.max(0, emails.indexOf(email)) % PALETTE.length];
++
++  const buckets = useMemo(
++    () => bucketize(payload?.rows ?? [], visible.length ? visible : emails, range),
++    [payload, visible, emails, range],
++  );
++
++  const dayBuckets = useMemo(() => bucketize(payload?.rows ?? [], emails, 'day'), [payload, emails]);
++  const allDays = useMemo(() => dayBuckets.reduce((s, b) => s + b.total, 0), [dayBuckets]);
++  const today = dayBuckets[dayBuckets.length - 1];
++  const prevDay = dayBuckets[dayBuckets.length - 2];
++  const last7 = dayBuckets.slice(-7).reduce((s, b) => s + b.total, 0);
++  const deltaPct = prevDay && prevDay.total > 0 && today ? ((today.total - prevDay.total) / prevDay.total) * 100 : 0;
++
++  const totalsByClient = useMemo(() => {
++    const out: Record<string, number> = {};
++    emails.forEach((e) => {
++      out[e] = (payload?.rows ?? []).reduce((s, r) => (r.email === e ? s + r.up + r.down : s), 0);
++    });
++    return out;
++  }, [payload, emails]);
++
++  const sumAll = Object.values(totalsByClient).reduce((a, b) => a + b, 0) || 1;
++
++  // 套餐用量：以最新有数据的那天所属月份为准
++  const monthStat = useMemo(() => {
++    const last = dayBuckets[dayBuckets.length - 1];
++    if (!last) return null;
++    const monthPrefix = last.key.slice(0, 7);
++    const [y, m] = monthPrefix.split('-').map(Number);
++    const monthDays = new Date(y, m, 0).getDate();
++    const elapsed = Math.max(1, Number(last.key.slice(8, 10)));
++    const used = dayBuckets
++      .filter((b) => b.key.startsWith(monthPrefix))
++      .reduce((s, b) => s + b.total, 0);
++    const dailyAvg = used / elapsed;
++    const forecast = dailyAvg * monthDays;
++    const pct = (used / PLAN_BYTES) * 100;
++    const fPct = (forecast / PLAN_BYTES) * 100;
++    const level: 'ok' | 'warn' | 'bad' = fPct > 100 ? 'bad' : fPct > 80 ? 'warn' : 'ok';
++    const label = fPct > 100 ? '预计超量' : fPct > 80 ? '接近上限' : '安全';
++    return {
++      monthDays,
++      elapsed,
++      used,
++      dailyAvg,
++      forecast,
++      pct,
++      fPct,
++      level,
++      label,
++      remainDays: Math.max(0, monthDays - elapsed),
++    };
++  }, [dayBuckets]);
++
++  // 日历：一格一天
++  const calendar = useMemo(() => {
++    const last = dayBuckets[dayBuckets.length - 1];
++    if (!last) return { cells: [] as Array<{ d: number; v: number } | null>, maxV: 0, title: '' };
++    const [y, m] = last.key.slice(0, 7).split('-').map(Number);
++    const total = new Date(y, m, 0).getDate();
++    const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7;
++    const valueByDay = new Map(dayBuckets.map((b) => [b.key, b.total]));
++    const maxV = Math.max(...dayBuckets.map((b) => b.total), 0);
++    const cells: Array<{ d: number; v: number } | null> = [];
++    for (let i = 0; i < lead; i += 1) cells.push(null);
++    for (let d = 1; d <= total; d += 1) {
++      const key = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
++      cells.push({ d, v: valueByDay.get(key) ?? 0 });
++    }
++    return { cells, maxV, title: `${y} 年 ${m} 月` };
++  }, [dayBuckets]);
++
++  // 时段分布：把 hourly 压成 0-23 点的「日均」
++  const hourlyProfile = useMemo(() => {
++    const hourly = payload?.hourly ?? [];
++    if (!hourly.length) return null;
++    const daySet = new Set(hourly.map((r) => r.hour.slice(0, 10)));
++    const dayCount = Math.max(1, daySet.size);
++    const byHour = new Map<number, number>();
++    hourly.forEach((r) => {
++      const h = Number(r.hour.slice(11, 13));
++      byHour.set(h, (byHour.get(h) ?? 0) + r.up + r.down);
++    });
++    const slots = Array.from({ length: 24 }, (_, i) => ({ hour: i, avg: (byHour.get(i) ?? 0) / dayCount }));
++    const maxAvg = Math.max(...slots.map((s) => s.avg), 1);
++    const peak = slots.reduce((best, s) => (s.avg > best.avg ? s : best), slots[0]);
++    return { slots, maxAvg, dayCount, peak };
++  }, [payload]);
++
++  // 健康：最紧急的证书
++  const urgentCert = useMemo(() => {
++    const certs = health?.certs ?? [];
++    if (!certs.length) return null;
++    return certs.reduce((min, c) => (c.daysLeft < min.daysLeft ? c : min), certs[0]);
++  }, [health]);
++
++  // ---- chart geometry ----
++  const W = 960;
++  const H = 340;
++  const L = 58;
++  const R = 14;
++  const T = 34;
++  const B = 44;
++  const iw = W - L - R;
++  const ih = H - T - B;
++
++  const peak = buckets.reduce((max, b) => {
++    const s = visible.reduce((acc, e) => acc + (b.parts[e]?.total ?? 0), 0);
++    return Math.max(max, s / GIB);
++  }, 0);
++  // 顶部留 15% 余量，柱顶数值才不会贴到上边框
++  const { step: yStep, max: yMax } = niceScale((peak || 1) * 1.15, 5);
++  const yOf = (v: number): number => T + ih - (v / (yMax * GIB)) * ih;
++
++  const step = buckets.length ? iw / buckets.length : iw;
++  const bw = Math.min(52, step * 0.5);
++  const quotaBytes = DAILY_QUOTA_GB * GIB * Math.max(1, visible.length);
++
++  const pageClass = ['daily-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="daily-inner">
++              <div className="daily-header">
++                <div>
++                  <Typography.Title level={3} className="daily-title">
++                    {t('pages.daily.title', '每日流量')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    {payload?.dbPath ? `数据源 ${payload.dbPath}` : '按客户端统计的每日用量'}
++                  </Typography.Text>
++                </div>
++                <Segmented<Granularity>
++                  value={range}
++                  onChange={(v) => setRange(v)}
++                  options={[
++                    { label: '日常', value: 'day' },
++                    { label: '每周', value: 'week' },
++                    { label: '每月', value: 'month' },
++                  ]}
++                />
++              </div>
++
++              <Spin spinning={loading} delay={150}>
++                {!loading && !payload?.available ? (
++                  <Empty description={payload?.error || '未找到采集数据'} />
++                ) : (
++                  <>
++                    {monthStat && (
++                      <Card size="small" className="daily-plan-card">
++                        <div className="daily-plan-top">
++                          <div>
++                            <span className="daily-plan-k">本月套餐用量</span>
++                            <span className="daily-plan-v">
++                              {gb(monthStat.used)}
++                              <em>/ {PLAN_TB} TB</em>
++                            </span>
++                          </div>
++                          <span className={`daily-badge ${monthStat.level}`}>
++                            {monthStat.label} · 已用 {monthStat.pct.toFixed(1)}%
++                          </span>
++                        </div>
++                        <div className="daily-track">
++                          <div
++                            className={`daily-track-fill ${monthStat.level}`}
++                            style={{ width: `${Math.min(monthStat.pct, 100).toFixed(2)}%` }}
++                          />
++                          <div
++                            className="daily-track-ghost"
++                            style={{
++                              left: `${Math.min(monthStat.pct, 100).toFixed(2)}%`,
++                              width: `${Math.min(
++                                Math.max(monthStat.fPct - monthStat.pct, 0),
++                                100 - Math.min(monthStat.pct, 100),
++                              ).toFixed(2)}%`,
++                            }}
++                          />
++                          <div
++                            className="daily-track-mark"
++                            style={{
++                              left: `${((monthStat.elapsed / monthStat.monthDays) * 100).toFixed(2)}%`,
++                            }}
++                          />
++                        </div>
++                        <div className="daily-plan-foot">
++                          <span>
++                            已用 <b>{gb(monthStat.used)} GB</b>
++                          </span>
++                          <span>
++                            日均 <b>{gb(monthStat.dailyAvg)} GB</b>
++                          </span>
++                          <span>
++                            月底预计 <b>{gb(monthStat.forecast).split('.')[0]} GB</b>
++                          </span>
++                          <span>
++                            剩 <b>{monthStat.remainDays}</b> 天 · 还能用{' '}
++                            <b>{gb(Math.max(0, PLAN_BYTES - monthStat.used)).split('.')[0]} GB</b>
++                          </span>
++                        </div>
++                      </Card>
++                    )}
++
++                    <div className="daily-cards">
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">今日 · {today?.key ?? '—'}</span>
++                        <span className="daily-v">
++                          {gb(today?.total ?? 0)}
++                          <em>GB</em>
++                        </span>
++                        <span className={`daily-d ${deltaPct >= 0 ? 'worse' : 'better'}`}>
++                          <b>
++                            {deltaPct >= 0 ? '↑' : '↓'} {Math.abs(deltaPct).toFixed(0)}%
++                          </b>{' '}
++                          较前一日
++                        </span>
++                      </Card>
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">近 7 天</span>
++                        <span className="daily-v">
++                          {gb(last7)}
++                          <em>GB</em>
++                        </span>
++                        <span className="daily-d">日均 {gb(last7 / 7)} GB</span>
++                      </Card>
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">全部（{dayBuckets.length} 天）</span>
++                        <span className="daily-v">
++                          {gb(allDays)}
++                          <em>GB</em>
++                        </span>
++                        <span className="daily-d">
++                          日均 {gb(allDays / Math.max(1, dayBuckets.length))} GB
++                        </span>
++                      </Card>
++                    </div>
++
++                    <Card size="small" className="daily-chart-card">
++                      <svg className="daily-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMidYMid meet">
++                        <text className="daily-axl" x={L - 10} y={T - 19} textAnchor="end" style={{ fontSize: 10 }}>
++                          GB
++                        </text>
++                        {Array.from({ length: 6 }, (_, i) => {
++                          const val = yStep * i;
++                          const yy = T + ih - (val / yMax) * ih;
++                          return (
++                            <g key={`grid-${i}`}>
++                              <line className="daily-grid" x1={L} y1={yy} x2={W - R} y2={yy} />
++                              <text className="daily-axl" x={L - 10} y={yy + 3.5} textAnchor="end">
++                                {Number(val.toFixed(2))}
++                              </text>
++                            </g>
++                          );
++                        })}
++                        {DAILY_QUOTA_GB > 0 && (
++                          <g>
++                            <line
++                              className="daily-quota-line"
++                              x1={L}
++                              y1={yOf(quotaBytes)}
++                              x2={W - R}
++                              y2={yOf(quotaBytes)}
++                            />
++                            <text
++                              className="daily-quota-label"
++                              x={W - R}
++                              y={yOf(quotaBytes) - 5}
++                              textAnchor="end"
++                            >
++                              配额 {DAILY_QUOTA_GB} GB/人
++                            </text>
++                          </g>
++                        )}
++
++                        {buckets.map((b, i) => {
++                          const cx = L + step * i + step / 2;
++                          let acc = 0;
++                          const visibleTotal = visible.reduce((s, e) => s + (b.parts[e]?.total ?? 0), 0);
++                          const over = visibleTotal > quotaBytes;
++                          return (
++                            <g key={b.key}>
++                              {visible.map((email, ci) => {
++                                const v = b.parts[email]?.total ?? 0;
++                                if (v <= 0) return null;
++                                const y0 = yOf(acc);
++                                const y1 = yOf(acc + v);
++                                const h = Math.max(1.5, y0 - y1);
++                                const isTop = ci === visible.length - 1;
++                                const r = isTop ? Math.min(4, h / 2, bw / 2) : 0;
++                                const dim = focus !== null && focus !== email;
++                                acc += v;
++                                return (
++                                  <path
++                                    key={`${b.key}-${email}`}
++                                    className={`daily-bar${dim ? ' is-dim' : ''}${
++                                      focus === email ? ' is-focus' : ''
++                                    }`}
++                                    fill={colorOf(email)}
++                                    stroke="rgba(0,0,0,.45)"
++                                    strokeWidth={1}
++                                    d={`M${(cx - bw / 2).toFixed(1)},${y0.toFixed(1)}
++                                       v${(-h + r).toFixed(1)} q0,${-r} ${r},${-r}
++                                       h${(bw - 2 * r).toFixed(1)} q${r},0 ${r},${r}
++                                       v${(h - r).toFixed(1)} z`}
++                                    onMouseEnter={() => setFocus(email)}
++                                    onMouseLeave={() => setFocus(null)}
++                                  >
++                                    <title>
++                                      {`${b.key} · ${email}\n合计 ${gb(v)} GB`}
++                                    </title>
++                                  </path>
++                                );
++                              })}
++                              {visibleTotal > 0 && (
++                                <text
++                                  className={`daily-val${over ? ' is-over' : ''}`}
++                                  x={cx}
++                                  y={yOf(visibleTotal) - 7}
++                                  textAnchor="middle"
++                                >
++                                  {gb(visibleTotal)}
++                                </text>
++                              )}
++                              <text className="daily-axl" x={cx} y={H - 13} textAnchor="middle">
++                                {b.label}
++                              </text>
++                            </g>
++                          );
++                        })}
++                      </svg>
++                    </Card>
++
++                    {hourlyProfile && (
++                      <Card size="small" className="daily-hour-card">
++                        <div className="daily-hour-head">
++                          <span>时段分布</span>
++                          <span className="daily-hour-sub">
++                            近 {hourlyProfile.dayCount} 天 · 每天该时段的平均用量，峰值在{' '}
++                            {hourlyProfile.peak.hour}:00（{gb(hourlyProfile.peak.avg)} GB）
++                          </span>
++                        </div>
++                        <div className="daily-hour-bars">
++                          {hourlyProfile.slots.map((s) => {
++                            const ratio = s.avg / hourlyProfile.maxAvg;
++                            const isPeak = s.hour === hourlyProfile.peak.hour;
++                            return (
++                              <div
++                                key={`h-${s.hour}`}
++                                className="daily-hour-col"
++                                title={`${s.hour}:00 · ${gb(s.avg)} GB`}
++                              >
++                                <div
++                                  className={`daily-hour-bar${isPeak ? ' peak' : ''}`}
++                                  style={{ height: `${Math.max(2, ratio * 100)}%` }}
++                                />
++                                <span className="daily-hour-x">{s.hour % 3 === 0 ? s.hour : ''}</span>
++                              </div>
++                            );
++                          })}
++                        </div>
++                      </Card>
++                    )}
++
++                    <Card size="small" className="daily-cal-card">
++                      <div className="daily-cal-head">
++                        <span>{calendar.title}</span>
++                        <div className="daily-cal-legend">
++                          少
++                          <i className="daily-cal-sw0" />
++                          <i style={{ background: 'rgba(236,72,153,.25)' }} />
++                          <i style={{ background: 'rgba(236,72,153,.5)' }} />
++                          <i style={{ background: 'rgba(236,72,153,.75)' }} />
++                          <i style={{ background: '#ec4899' }} />
++                          多
++                        </div>
++                      </div>
++                      <div className="daily-cal">
++                        {WEEKDAYS.map((w) => (
++                          <div key={`wd-${w}`} className="daily-cal-h">
++                            {w}
++                          </div>
++                        ))}
++                        {calendar.cells.map((cell, idx) => {
++                          if (!cell) return <div key={`blank-${idx}`} />;
++                          if (!cell.v) {
++                            return (
++                              <div key={`d-${cell.d}`} className="daily-hcell">
++                                <div className="daily-hcell-d">{cell.d}</div>
++                              </div>
++                            );
++                          }
++                          const ratio = calendar.maxV > 0 ? cell.v / calendar.maxV : 0;
++                          const alpha =
++                            ratio >= 0.75 ? 1 : ratio >= 0.5 ? 0.75 : ratio >= 0.25 ? 0.5 : 0.25;
++                          const isPeak = cell.v === calendar.maxV;
++                          return (
++                            <div
++                              key={`d-${cell.d}`}
++                              className={`daily-hcell on${isPeak ? ' peak' : ''}`}
++                              style={{ background: `rgba(236,72,153,${alpha})` }}
++                              title={`${cell.d} 日 ${gb(cell.v)} GB`}
++                            >
++                              <div className="daily-hcell-d">{cell.d}</div>
++                              <span className="daily-hcell-v">{gb(cell.v)}</span>
++                            </div>
++                          );
++                        })}
++                      </div>
++                    </Card>
++
++                    {health && (
++                      <Card size="small" className="daily-health-card">
++                        <div className="daily-health-head">服务器健康</div>
++                        <div className="daily-health-grid">
++                          <div className="daily-health-item">
++                            <span className="daily-hk">磁盘</span>
++                            <span className="daily-hv">
++                              {gb(health.diskTotal - health.diskFree).split('.')[0]} /{' '}
++                              {gb(health.diskTotal).split('.')[0]} GB
++                            </span>
++                            <span
++                              className={`daily-hd ${
++                                health.diskTotal > 0 &&
++                                (health.diskTotal - health.diskFree) / health.diskTotal > 0.9
++                                  ? 'bad'
++                                  : health.diskTotal > 0 &&
++                                      (health.diskTotal - health.diskFree) / health.diskTotal > 0.8
++                                    ? 'warn'
++                                    : ''
++                              }`}
++                            >
++                              {health.diskTotal > 0
++                                ? (((health.diskTotal - health.diskFree) / health.diskTotal) * 100).toFixed(0)
++                                : 0}
++                              %
++                            </span>
++                          </div>
++                          <div className="daily-health-item">
++                            <span className="daily-hk">内存</span>
++                            <span className="daily-hv">
++                              {gb(health.memTotal - health.memAvail).split('.')[0]} /{' '}
++                              {gb(health.memTotal).split('.')[0]} GB
++                            </span>
++                            <span className="daily-hd">可用 {gb(health.memAvail).split('.')[0]} GB</span>
++                          </div>
++                          <div className="daily-health-item">
++                            <span className="daily-hk">负载</span>
++                            <span className="daily-hv">{health.load1.toFixed(2)}</span>
++                            <span className="daily-hd">
++                              5m {health.load5.toFixed(2)} · 15m {health.load15.toFixed(2)}
++                            </span>
++                          </div>
++                          <div className="daily-health-item">
++                            <span className="daily-hk">证书</span>
++                            <span className="daily-hv">{urgentCert ? `${urgentCert.daysLeft} 天` : '未找到'}</span>
++                            <span
++                              className={`daily-hd ${
++                                urgentCert && urgentCert.daysLeft < 14
++                                  ? 'bad'
++                                  : urgentCert && urgentCert.daysLeft < 30
++                                    ? 'warn'
++                                    : ''
++                              }`}
++                            >
++                              {urgentCert ? urgentCert.domain : '—'}
++                            </span>
++                          </div>
++                        </div>
++                      </Card>
++                    )}
++
++                    <div className="daily-legend">
++                      {emails.map((email) => (
++                        <div
++                          key={email}
++                          className={`daily-lg${hidden.includes(email) ? ' off' : ''}`}
++                          onClick={() =>
++                            setHidden((prev) =>
++                              prev.includes(email) ? prev.filter((x) => x !== email) : [...prev, email],
++                            )
++                          }
++                          onMouseEnter={() => {
++                            if (!hidden.includes(email)) setFocus(email);
++                          }}
++                          onMouseLeave={() => setFocus(null)}
++                        >
++                          <i style={{ background: colorOf(email) }} />
++                          <span>{email}</span>
++                          <b>{gb(totalsByClient[email] ?? 0)} GB</b>
++                          <span className="daily-pct">
++                            {(((totalsByClient[email] ?? 0) / sumAll) * 100).toFixed(0)}%
++                          </span>
++                        </div>
++                      ))}
++                    </div>
++                  </>
++                )}
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++    </ConfigProvider>
++  );
++}
+diff --git a/frontend/src/pages/index/IndexPage.tsx b/frontend/src/pages/index/IndexPage.tsx
+index 63fda3f..a3788c7 100644
+--- a/frontend/src/pages/index/IndexPage.tsx
++++ b/frontend/src/pages/index/IndexPage.tsx
+@@ -22,7 +22,6 @@ import { useStatusQuery } from '@/api/queries/useStatusQuery';
+ import { useMediaQuery } from '@/hooks/useMediaQuery';
+ import AppSidebar from '@/layouts/AppSidebar';
+ import { LazyMount } from '@/components/utility';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { setMessageInstance } from '@/utils/messageBus';
+ import OverviewActionBar from './OverviewActionBar';
+ import VitalTile from './VitalTile';
+@@ -226,8 +225,6 @@ export default function IndexPage() {
+                     onOpenVersionSwitch={() => setVersionOpen(true)}
+                   />
+ 
+-                  <SponsorSlot slot="dashboard" />
+-
+                   {health && (
+                     <div className="ov-health" style={{ color: health.color }}>
+                       <span className="ov-health-mark" />
+diff --git a/frontend/src/pages/login/LoginPage.tsx b/frontend/src/pages/login/LoginPage.tsx
+index 8c6a96e..1c4a26f 100644
+--- a/frontend/src/pages/login/LoginPage.tsx
++++ b/frontend/src/pages/login/LoginPage.tsx
+@@ -27,7 +27,6 @@ import { FormProvider, useForm } from 'react-hook-form';
+ import { HttpUtil, LanguageManager } from '@/utils';
+ import { FormField, rhfZodValidate } from '@/components/form/rhf';
+ import { setMessageInstance } from '@/utils/messageBus';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { pauseAnimationsUntilLeave, themeModeKey, useTheme } from '@/hooks/useTheme';
+ import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
+ import './LoginPage.css';
+@@ -251,7 +250,6 @@ export default function LoginPage() {
+                     </Form.Item>
+                   </Form>
+                 </FormProvider>
+-                <SponsorSlot slot="login" variant="compact" className="login-sponsor" />
+               </div>
+             )}
+           </div>
+diff --git a/frontend/src/routes/panelRoutes.tsx b/frontend/src/routes/panelRoutes.tsx
+index b003a11..e460a4e 100644
+--- a/frontend/src/routes/panelRoutes.tsx
++++ b/frontend/src/routes/panelRoutes.tsx
+@@ -2,12 +2,13 @@ import { lazy } from 'react';
+ import type { ComponentType } from 'react';
+ import {
+   ApiOutlined,
++  AreaChartOutlined,
+   ClusterOutlined,
+-  CrownOutlined,
+   DashboardOutlined,
+   ExportOutlined,
+   GlobalOutlined,
+   ImportOutlined,
++  SafetyCertificateOutlined,
+   SettingOutlined,
+   SwapOutlined,
+   TagsOutlined,
+@@ -24,7 +25,8 @@ const HostsPage = lazy(() => import('@/pages/hosts/HostsPage'));
+ const SettingsPage = lazy(() => import('@/pages/settings/SettingsPage'));
+ const XrayPage = lazy(() => import('@/pages/xray/XrayPage'));
+ const ApiDocsPage = lazy(() => import('@/pages/api-docs/ApiDocsPage'));
+-const SponsorsPage = lazy(() => import('@/pages/sponsors/SponsorsPage'));
++const DailyPage = lazy(() => import('@/pages/daily/DailyPage'));
++const CertsPage = lazy(() => import('@/pages/certs/CertsPage'));
+ 
+ export interface PanelRoute {
+   path: string;
+@@ -39,6 +41,8 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/', titleKey: 'menu.dashboard', icon: DashboardOutlined, component: IndexPage },
+   { path: '/inbounds', titleKey: 'menu.inbounds', icon: ImportOutlined, component: InboundsPage },
+   { path: '/clients', titleKey: 'menu.clients', icon: TeamOutlined, component: ClientsPage },
++  { path: '/daily', titleKey: 'menu.dailyTraffic', icon: AreaChartOutlined, component: DailyPage },
++  { path: '/certs', titleKey: 'menu.certs', icon: SafetyCertificateOutlined, component: CertsPage },
+   { path: '/groups', titleKey: 'menu.groups', icon: TagsOutlined, component: GroupsPage },
+   { path: '/nodes', titleKey: 'menu.nodes', icon: ClusterOutlined, component: NodesPage },
+   { path: '/hosts', titleKey: 'menu.hosts', icon: GlobalOutlined, component: HostsPage },
+@@ -47,7 +51,6 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/settings', titleKey: 'menu.settings', icon: SettingOutlined, component: SettingsPage },
+   { path: '/xray', titleKey: 'menu.xray', icon: ToolOutlined, component: XrayPage },
+   { path: '/api-docs', titleKey: 'menu.apiDocs', icon: ApiOutlined, component: ApiDocsPage },
+-  { path: '/sponsors', titleKey: 'menu.sponsors', icon: CrownOutlined, component: SponsorsPage },
+ ];
+ 
+ export const PANEL_ROUTE_PATHS = PANEL_ROUTES.map((route) => route.path);
+diff --git a/internal/web/controller/api.go b/internal/web/controller/api.go
+index 879b6e9..d8806f8 100644
+--- a/internal/web/controller/api.go
++++ b/internal/web/controller/api.go
+@@ -241,6 +241,12 @@ func (a *APIController) initRouter(g *gin.RouterGroup, router http.Handler) {
+ 	hosts := api.Group("/hosts")
+ 	a.hostController = NewHostController(hosts)
+ 
++	// Daily traffic — read-only view of the external collector (x-ui_daily.sh).
++	NewDailyController(api.Group("/daily"))
++
++	// Certificates — scans acme.sh + nginx ssl dirs and probes live TLS per SNI.
++	NewCertsController(api.Group("/certs"))
++
+ 	// Settings + Xray config management live under the API surface too, so the
+ 	// same API token drives them. Paths are /panel/api/setting/* and
+ 	// /panel/api/xray/*.
+diff --git a/internal/web/controller/certs.go b/internal/web/controller/certs.go
+new file mode 100644
+index 0000000..af717d6
+--- /dev/null
++++ b/internal/web/controller/certs.go
+@@ -0,0 +1,259 @@
++package controller
++
++import (
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"net"
++	"os"
++	"path/filepath"
++	"regexp"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/gin-gonic/gin"
++)
++
++// CertEntry is one certificate file discovered on the host.
++type CertEntry struct {
++	Domain     string   `json:"domain" example:"heat.hondac.top"`
++	SANs       []string `json:"sans"`
++	Issuer     string   `json:"issuer" example:"Let's Encrypt"`
++	NotBefore  int64    `json:"notBefore"`
++	NotAfter   int64    `json:"notAfter"`
++	DaysLeft   int      `json:"daysLeft" example:"67"`
++	Serial     string   `json:"serial"`
++	SourcePath string   `json:"sourcePath"`
++	Kind       string   `json:"kind" example:"acme"` // acme | nginx
++	SelfSigned bool     `json:"selfSigned"`
++	InUse      []string `json:"inUse"` // server_name blocks referencing this file
++}
++
++// ProbeEntry is what the host actually serves on :443 for a given SNI.
++type ProbeEntry struct {
++	Host     string   `json:"host" example:"heat.hondac.top"`
++	Ok       bool     `json:"ok"`
++	Error    string   `json:"error,omitempty"`
++	Domain   string   `json:"domain"`
++	SANs     []string `json:"sans"`
++	Issuer   string   `json:"issuer"`
++	NotAfter int64    `json:"notAfter"`
++	DaysLeft int      `json:"daysLeft"`
++	Matched  bool     `json:"matched"`
++}
++
++// CertsPayload is what the panel's certificate page renders.
++type CertsPayload struct {
++	Certs       []CertEntry  `json:"certs"`
++	Probes      []ProbeEntry `json:"probes"`
++	GeneratedAt int64        `json:"generatedAt"`
++}
++
++// CertsController lists every certificate on the host and probes live TLS.
++type CertsController struct {
++	BaseController
++}
++
++// NewCertsController creates the controller and registers its routes.
++func NewCertsController(g *gin.RouterGroup) *CertsController {
++	a := &CertsController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *CertsController) initRouter(g *gin.RouterGroup) {
++	g.GET("/list", a.list)
++}
++
++var serverNameRe = regexp.MustCompile(`(?m)^\s*server_name\s+([^;]+);`)
++
++func (a *CertsController) list(c *gin.Context) {
++	p := CertsPayload{Certs: []CertEntry{}, Probes: []ProbeEntry{}, GeneratedAt: time.Now().Unix()}
++	// 单张证书解析异常时返回已收集到的部分，而不是整页 500
++	defer func() {
++		if r := recover(); r != nil {
++			jsonObj(c, p, nil)
++		}
++	}()
++
++	// 1) 扫描证书文件：acme.sh 源 + nginx 目录副本
++	type srcFile struct {
++		path string
++		kind string
++	}
++	var files []srcFile
++	if m, _ := filepath.Glob("/root/.acme.sh/*/fullchain.cer"); len(m) > 0 {
++		for _, f := range m {
++			files = append(files, srcFile{f, "acme"})
++		}
++	}
++	if m, _ := filepath.Glob("/etc/nginx/ssl/*/fullchain.*"); len(m) > 0 {
++		for _, f := range m {
++			// 只认正式后缀，排除 fullchain.pem.bak-20260921 这类历史备份
++			base := filepath.Base(f)
++			if !strings.HasSuffix(base, ".pem") && !strings.HasSuffix(base, ".cer") && !strings.HasSuffix(base, ".crt") {
++				continue
++			}
++			files = append(files, srcFile{f, "nginx"})
++		}
++	}
++
++	seenSerial := map[string]bool{}
++	for _, sf := range files {
++		entry, serial, ok := readCertFile(sf.path, sf.kind)
++		if !ok {
++			continue
++		}
++		if seenSerial[serial] {
++			continue
++		}
++		seenSerial[serial] = true
++		p.Certs = append(p.Certs, entry)
++	}
++	sort.Slice(p.Certs, func(i, j int) bool { return p.Certs[i].DaysLeft < p.Certs[j].DaysLeft })
++
++	// 2) 从 nginx 配置收集 server_name，做线上 TLS 探测
++	hosts := collectServerNames()
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	sem := make(chan struct{}, 4)
++	for _, h := range hosts {
++		wg.Add(1)
++		go func(host string) {
++			defer wg.Done()
++			sem <- struct{}{}
++			defer func() { <-sem }()
++			pe := probeTLS(host)
++			mu.Lock()
++			p.Probes = append(p.Probes, pe)
++			mu.Unlock()
++		}(h)
++	}
++	wg.Wait()
++	sort.Slice(p.Probes, func(i, j int) bool { return p.Probes[i].Host < p.Probes[j].Host })
++
++	jsonObj(c, p, nil)
++}
++
++func daysLeft(t time.Time) int {
++	return int(time.Until(t).Hours() / 24)
++}
++
++func readCertFile(path, kind string) (CertEntry, string, bool) {
++	var e CertEntry
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return e, "", false
++	}
++	var cert *x509.Certificate
++	for {
++		var block *pem.Block
++		block, data = pem.Decode(data)
++		if block == nil {
++			break
++		}
++		if block.Type == "CERTIFICATE" {
++			c, err := x509.ParseCertificate(block.Bytes)
++			if err != nil {
++				continue
++			}
++			cert = c
++			break // fullchain 第一张就是叶证书
++		}
++	}
++	if cert == nil {
++		return e, "", false
++	}
++
++	e.Domain = cert.Subject.CommonName
++	e.SANs = cert.DNSNames
++	// 自签证书的 Organization 可能为空数组，必须先判长度再取下标
++	if len(cert.Issuer.Organization) > 0 {
++		e.Issuer = cert.Issuer.Organization[0]
++	} else {
++		e.Issuer = cert.Issuer.CommonName
++	}
++	e.NotBefore = cert.NotBefore.Unix()
++	e.NotAfter = cert.NotAfter.Unix()
++	e.DaysLeft = daysLeft(cert.NotAfter)
++	e.Serial = cert.SerialNumber.Text(16)
++	e.SourcePath = path
++	e.Kind = kind
++	e.SelfSigned = cert.Subject.String() == cert.Issuer.String()
++	return e, e.Serial, true
++}
++
++// collectServerNames 从 nginx 配置里挖出所有 server_name，去掉占位符
++func collectServerNames() []string {
++	var files []string
++	if m, _ := filepath.Glob("/etc/nginx/conf.d/*.conf"); len(m) > 0 {
++		files = append(files, m...)
++	}
++	if m, _ := filepath.Glob("/etc/nginx/sites-enabled/*"); len(m) > 0 {
++		files = append(files, m...)
++	}
++	files = append(files, "/etc/nginx/nginx.conf")
++
++	set := map[string]bool{}
++	for _, f := range files {
++		data, err := os.ReadFile(f)
++		if err != nil {
++			continue
++		}
++		for _, m := range serverNameRe.FindAllStringSubmatch(string(data), -1) {
++			for _, name := range strings.Fields(m[1]) {
++				name = strings.TrimSpace(name)
++				if name == "" || name == "_" || name == "localhost" || strings.HasPrefix(name, "~") {
++					continue
++				}
++				// 通配符域名不探测（无法直接 dial）
++				if strings.HasPrefix(name, "*.") || strings.ContainsAny(name, "*$") {
++					continue
++				}
++				set[name] = true
++			}
++		}
++	}
++	out := make([]string, 0, len(set))
++	for k := range set {
++		out = append(out, k)
++	}
++	sort.Strings(out)
++	return out
++}
++
++func probeTLS(host string) ProbeEntry {
++	p := ProbeEntry{Host: host}
++	// 这里故意跳过证书校验：目的就是「看该 SNI 实际下发哪张证书」，
++	// 包括域名不匹配、自签、过期的情况；不校验证书链反而更符合审计需求。
++	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 6 * time.Second}, "tcp", host+":443", &tls.Config{
++		ServerName:         host,
++		InsecureSkipVerify: true, //nolint:gosec // 审计用途，只读证书元数据
++		MinVersion:         tls.VersionTLS12,
++	})
++	if err != nil {
++		p.Error = err.Error()
++		return p
++	}
++	defer conn.Close()
++	state := conn.ConnectionState()
++	if len(state.PeerCertificates) == 0 {
++		p.Error = "no peer certificate"
++		return p
++	}
++	cert := state.PeerCertificates[0]
++	p.Ok = true
++	p.Domain = cert.Subject.CommonName
++	p.SANs = cert.DNSNames
++	if len(cert.Issuer.Organization) > 0 {
++		p.Issuer = cert.Issuer.Organization[0]
++	} else {
++		p.Issuer = cert.Issuer.CommonName
++	}
++	p.NotAfter = cert.NotAfter.Unix()
++	p.DaysLeft = daysLeft(cert.NotAfter)
++	p.Matched = cert.VerifyHostname(host) == nil
++	return p
++}
+diff --git a/internal/web/controller/daily.go b/internal/web/controller/daily.go
+new file mode 100644
+index 0000000..eae356d
+--- /dev/null
++++ b/internal/web/controller/daily.go
+@@ -0,0 +1,233 @@
++package controller
++
++import (
++	"crypto/x509"
++	"database/sql"
++	"encoding/pem"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	_ "github.com/mattn/go-sqlite3"
++)
++
++// dailyTrafficDB is the external collector's SQLite file (written by x-ui_daily.sh).
++const dailyTrafficDB = "/var/lib/x-ui-ch/daily.db"
++
++// DailyTrafficRow is one (day, email) slice of the collector's history.
++type DailyTrafficRow struct {
++	Day   string `json:"day" example:"2026-12-12"`
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++}
++
++// DailyHourlyRow is one (hour, email) slice, hour format "2026-12-13 14".
++type DailyHourlyRow struct {
++	Hour  string `json:"hour" example:"2026-12-13 14"`
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++}
++
++// DailyTrafficState is the collector's last sampled cumulative counter per email.
++type DailyTrafficState struct {
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++	Ts    int64  `json:"ts" example:"1735689600"`
++}
++
++// DailyTrafficPayload is what the panel's traffic page renders.
++type DailyTrafficPayload struct {
++	Rows        []DailyTrafficRow   `json:"rows"`
++	Hourly      []DailyHourlyRow    `json:"hourly"`
++	State       []DailyTrafficState `json:"state"`
++	DBPath      string              `json:"dbPath" example:"/var/lib/x-ui-ch/daily.db"`
++	Available   bool                `json:"available" example:"true"`
++	Error       string              `json:"error,omitempty"`
++	GeneratedAt int64               `json:"generatedAt" example:"1735689600"`
++}
++
++// CertInfo is one certificate found under acme.sh.
++type CertInfo struct {
++	Domain    string `json:"domain" example:"heat.hondac.top"`
++	NotAfter  int64  `json:"notAfter" example:"1800000000"`
++	DaysLeft  int    `json:"daysLeft" example:"67"`
++	SourcePath string `json:"sourcePath"`
++}
++
++// HealthPayload is server-side health for the panel's health card.
++type HealthPayload struct {
++	DiskTotal  uint64     `json:"diskTotal"`
++	DiskFree   uint64     `json:"diskFree"`
++	MemTotal   uint64     `json:"memTotal"`
++	MemAvail   uint64     `json:"memAvail"`
++	Load1      float64    `json:"load1"`
++	Load5      float64    `json:"load5"`
++	Load15     float64    `json:"load15"`
++	UptimeSec  int64      `json:"uptimeSec"`
++	Certs      []CertInfo `json:"certs"`
++	Error      string     `json:"error,omitempty"`
++	GeneratedAt int64     `json:"generatedAt"`
++}
++
++// DailyController serves the externally collected traffic history plus host health.
++type DailyController struct {
++	BaseController
++}
++
++// NewDailyController creates the controller and registers its routes.
++func NewDailyController(g *gin.RouterGroup) *DailyController {
++	a := &DailyController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *DailyController) initRouter(g *gin.RouterGroup) {
++	g.GET("/traffic", a.traffic)
++	g.GET("/health", a.health)
++}
++
++// traffic returns every daily row, hourly buckets and the collector's last sample state.
++func (a *DailyController) traffic(c *gin.Context) {
++	payload := DailyTrafficPayload{
++		Rows:        []DailyTrafficRow{},
++		Hourly:      []DailyHourlyRow{},
++		State:       []DailyTrafficState{},
++		DBPath:      dailyTrafficDB,
++		GeneratedAt: time.Now().Unix(),
++	}
++
++	if _, err := os.Stat(dailyTrafficDB); err != nil {
++		payload.Error = "collector db not found: " + dailyTrafficDB
++		jsonObj(c, payload, nil)
++		return
++	}
++
++	db, err := sql.Open("sqlite3", "file:"+dailyTrafficDB+"?mode=ro")
++	if err != nil {
++		payload.Error = "open failed: " + err.Error()
++		jsonObj(c, payload, nil)
++		return
++	}
++	defer db.Close()
++
++	rows, err := db.Query("SELECT day, email, up, down FROM daily ORDER BY day")
++	if err != nil {
++		payload.Error = "query failed: " + err.Error()
++		jsonObj(c, payload, nil)
++		return
++	}
++	for rows.Next() {
++		var r DailyTrafficRow
++		if err := rows.Scan(&r.Day, &r.Email, &r.Up, &r.Down); err == nil {
++			payload.Rows = append(payload.Rows, r)
++		}
++	}
++	rows.Close()
++
++	// hourly 表是后加的，老库可能没有，查不到就当空
++	if hourlyRows, err := db.Query("SELECT hour, email, up, down FROM hourly ORDER BY hour"); err == nil {
++		for hourlyRows.Next() {
++			var h DailyHourlyRow
++			if err := hourlyRows.Scan(&h.Hour, &h.Email, &h.Up, &h.Down); err == nil {
++				payload.Hourly = append(payload.Hourly, h)
++			}
++		}
++		hourlyRows.Close()
++	}
++
++	if stateRows, err := db.Query("SELECT email, up, down, ts FROM state"); err == nil {
++		for stateRows.Next() {
++			var s DailyTrafficState
++			if err := stateRows.Scan(&s.Email, &s.Up, &s.Down, &s.Ts); err == nil {
++				payload.State = append(payload.State, s)
++			}
++		}
++		stateRows.Close()
++	}
++
++	payload.Available = true
++	jsonObj(c, payload, nil)
++}
++
++// health reports disk, memory, load and certificate expiry for the host.
++func (a *DailyController) health(c *gin.Context) {
++	p := HealthPayload{Certs: []CertInfo{}, GeneratedAt: time.Now().Unix()}
++
++	var st syscall.Statfs_t
++	if err := syscall.Statfs("/", &st); err == nil {
++		p.DiskTotal = st.Blocks * uint64(st.Bsize)
++		p.DiskFree = st.Bavail * uint64(st.Bsize)
++	}
++
++	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
++		for _, line := range strings.Split(string(b), "\n") {
++			f := strings.Fields(line)
++			if len(f) < 2 {
++				continue
++			}
++			v, err := strconv.ParseUint(f[1], 10, 64)
++			if err != nil {
++				continue
++			}
++			switch f[0] {
++			case "MemTotal:":
++				p.MemTotal = v * 1024
++			case "MemAvailable:":
++				p.MemAvail = v * 1024
++			}
++		}
++	}
++
++	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
++		f := strings.Fields(string(b))
++		if len(f) >= 3 {
++			p.Load1, _ = strconv.ParseFloat(f[0], 64)
++			p.Load5, _ = strconv.ParseFloat(f[1], 64)
++			p.Load15, _ = strconv.ParseFloat(f[2], 64)
++		}
++	}
++
++	if b, err := os.ReadFile("/proc/uptime"); err == nil {
++		f := strings.Fields(string(b))
++		if len(f) >= 1 {
++			if v, err := strconv.ParseFloat(f[0], 64); err == nil {
++				p.UptimeSec = int64(v)
++			}
++		}
++	}
++
++	matches, _ := filepath.Glob("/root/.acme.sh/*/fullchain.cer")
++	for _, m := range matches {
++		data, err := os.ReadFile(m)
++		if err != nil {
++			continue
++		}
++		block, _ := pem.Decode(data)
++		if block == nil {
++			continue
++		}
++		cert, err := x509.ParseCertificate(block.Bytes)
++		if err != nil {
++			continue
++		}
++		domain := cert.Subject.CommonName
++		if len(cert.DNSNames) > 0 {
++			domain = cert.DNSNames[0]
++		}
++		p.Certs = append(p.Certs, CertInfo{
++			Domain:     domain,
++			NotAfter:   cert.NotAfter.Unix(),
++			DaysLeft:   int(time.Until(cert.NotAfter).Hours() / 24),
++			SourcePath: m,
++		})
++	}
++
++	jsonObj(c, p, nil)
++}
+diff --git a/internal/web/translation/ar-EG.json b/internal/web/translation/ar-EG.json
+index 7238b09..7e82e6c 100644
+--- a/internal/web/translation/ar-EG.json
++++ b/internal/web/translation/ar-EG.json
+@@ -132,7 +132,9 @@
+     "themeLight": "فاتح",
+     "themeDark": "داكن",
+     "themeUltraDark": "داكن فائق",
+-    "themeSystem": "النظام"
++    "themeSystem": "النظام",
++    "dailyTraffic": "حركة المرور اليومية",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "زيارة",
+       "yourBrand": "علامتك التجارية هنا",
+       "yourBrandText": "ضع شركتك أمام آلاف مسؤولي الخوادم الذين يفتحون 3X-UI كل يوم."
++    },
++    "daily": {
++      "title": "حركة المرور اليومية",
++      "intro": "الاستخدام اليومي لكل عميل"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/en-US.json b/internal/web/translation/en-US.json
+index 5df5f1e..aa4b758 100644
+--- a/internal/web/translation/en-US.json
++++ b/internal/web/translation/en-US.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Light",
+     "themeDark": "Dark",
+     "themeUltraDark": "Ultra Dark",
+-    "themeSystem": "System"
++    "themeSystem": "System",
++    "dailyTraffic": "Daily Traffic",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Visit",
+       "yourBrand": "Your brand here",
+       "yourBrandText": "Put your company in front of thousands of server admins who open 3X-UI every day."
++    },
++    "daily": {
++      "title": "Daily Traffic",
++      "intro": "Per-client daily usage"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/es-ES.json b/internal/web/translation/es-ES.json
+index df05bd1..48add7a 100644
+--- a/internal/web/translation/es-ES.json
++++ b/internal/web/translation/es-ES.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Claro",
+     "themeDark": "Oscuro",
+     "themeUltraDark": "Ultra oscuro",
+-    "themeSystem": "Sistema"
++    "themeSystem": "Sistema",
++    "dailyTraffic": "Tráfico diario",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Visitar",
+       "yourBrand": "Tu marca aquí",
+       "yourBrandText": "Muestra tu empresa a miles de administradores de servidores que abren 3X-UI cada día."
++    },
++    "daily": {
++      "title": "Tráfico diario",
++      "intro": "Uso diario por cliente"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/fa-IR.json b/internal/web/translation/fa-IR.json
+index b898621..df8cc78 100644
+--- a/internal/web/translation/fa-IR.json
++++ b/internal/web/translation/fa-IR.json
+@@ -132,7 +132,9 @@
+     "themeLight": "روشن",
+     "themeDark": "تیره",
+     "themeUltraDark": "تیره فوق‌العاده",
+-    "themeSystem": "سیستم"
++    "themeSystem": "سیستم",
++    "dailyTraffic": "ترافیک روزانه",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "مشاهده",
+       "yourBrand": "جای برند شما",
+       "yourBrandText": "شرکت خود را جلوی چشم هزاران ادمین سروری بگذارید که هر روز 3X-UI را باز می‌کنند."
++    },
++    "daily": {
++      "title": "ترافیک روزانه",
++      "intro": "مصرف روزانه به تفکیک کاربر"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/id-ID.json b/internal/web/translation/id-ID.json
+index 77df992..ba3aff1 100644
+--- a/internal/web/translation/id-ID.json
++++ b/internal/web/translation/id-ID.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Terang",
+     "themeDark": "Gelap",
+     "themeUltraDark": "Gelap Ultra",
+-    "themeSystem": "Sistem"
++    "themeSystem": "Sistem",
++    "dailyTraffic": "Trafik Harian",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Kunjungi",
+       "yourBrand": "Merek Anda di sini",
+       "yourBrandText": "Tampilkan perusahaan Anda kepada ribuan admin server yang membuka 3X-UI setiap hari."
++    },
++    "daily": {
++      "title": "Trafik Harian",
++      "intro": "Pemakaian harian per klien"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/ja-JP.json b/internal/web/translation/ja-JP.json
+index 34cdd4d..1504d95 100644
+--- a/internal/web/translation/ja-JP.json
++++ b/internal/web/translation/ja-JP.json
+@@ -132,7 +132,9 @@
+     "themeLight": "ライト",
+     "themeDark": "ダーク",
+     "themeUltraDark": "ウルトラダーク",
+-    "themeSystem": "システム"
++    "themeSystem": "システム",
++    "dailyTraffic": "日別トラフィック",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "訪問",
+       "yourBrand": "ここにあなたのブランドを",
+       "yourBrandText": "毎日 3X-UI を開く何千人ものサーバー管理者に御社をアピールできます。"
++    },
++    "daily": {
++      "title": "日別トラフィック",
++      "intro": "クライアント別の日別使用量"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/pt-BR.json b/internal/web/translation/pt-BR.json
+index 781f6cd..e2a2f08 100644
+--- a/internal/web/translation/pt-BR.json
++++ b/internal/web/translation/pt-BR.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Claro",
+     "themeDark": "Escuro",
+     "themeUltraDark": "Ultra escuro",
+-    "themeSystem": "Sistema"
++    "themeSystem": "Sistema",
++    "dailyTraffic": "Tráfego Diário",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Visitar",
+       "yourBrand": "Sua marca aqui",
+       "yourBrandText": "Coloque sua empresa diante de milhares de administradores de servidores que abrem o 3X-UI todos os dias."
++    },
++    "daily": {
++      "title": "Tráfego Diário",
++      "intro": "Uso diário por cliente"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/ru-RU.json b/internal/web/translation/ru-RU.json
+index 5b5065d..97aeecb 100644
+--- a/internal/web/translation/ru-RU.json
++++ b/internal/web/translation/ru-RU.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Светлая",
+     "themeDark": "Тёмная",
+     "themeUltraDark": "Ультратёмная",
+-    "themeSystem": "Системная"
++    "themeSystem": "Системная",
++    "dailyTraffic": "Суточный трафик",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Перейти",
+       "yourBrand": "Здесь может быть ваш бренд",
+       "yourBrandText": "Покажите свою компанию тысячам администраторов серверов, которые каждый день открывают 3X-UI."
++    },
++    "daily": {
++      "title": "Суточный трафик",
++      "intro": "Суточный расход по клиентам"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/sk-SK.json b/internal/web/translation/sk-SK.json
+index 1759062..3997497 100644
+--- a/internal/web/translation/sk-SK.json
++++ b/internal/web/translation/sk-SK.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Svetlá",
+     "themeDark": "Tmavá",
+     "themeUltraDark": "Ultra tmavá",
+-    "themeSystem": "Systém"
++    "themeSystem": "Systém",
++    "dailyTraffic": "Denná prevádzka",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Navštíviť",
+       "yourBrand": "Miesto pre vašu značku",
+       "yourBrandText": "Predstavte svoju spoločnosť tisícom správcov serverov, ktorí denne otvárajú 3X-UI."
++    },
++    "daily": {
++      "title": "Denná prevádzka",
++      "intro": "Denná spotreba podľa klienta"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/tr-TR.json b/internal/web/translation/tr-TR.json
+index fbab4b8..1c596cd 100644
+--- a/internal/web/translation/tr-TR.json
++++ b/internal/web/translation/tr-TR.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Açık",
+     "themeDark": "Koyu",
+     "themeUltraDark": "Ultra koyu",
+-    "themeSystem": "Sistem"
++    "themeSystem": "Sistem",
++    "dailyTraffic": "Günlük Trafik",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Ziyaret et",
+       "yourBrand": "Markanız burada",
+       "yourBrandText": "Şirketinizi her gün 3X-UI açan binlerce sunucu yöneticisinin önüne çıkarın."
++    },
++    "daily": {
++      "title": "Günlük Trafik",
++      "intro": "İstemci başına günlük kullanım"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/uk-UA.json b/internal/web/translation/uk-UA.json
+index fb302d7..65a13c3 100644
+--- a/internal/web/translation/uk-UA.json
++++ b/internal/web/translation/uk-UA.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Світла",
+     "themeDark": "Темна",
+     "themeUltraDark": "Ультратемна",
+-    "themeSystem": "Системна"
++    "themeSystem": "Системна",
++    "dailyTraffic": "Добовий трафік",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Перейти",
+       "yourBrand": "Тут може бути ваш бренд",
+       "yourBrandText": "Покажіть свою компанію тисячам адміністраторів серверів, які щодня відкривають 3X-UI."
++    },
++    "daily": {
++      "title": "Добовий трафік",
++      "intro": "Добові витрати за клієнтами"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/vi-VN.json b/internal/web/translation/vi-VN.json
+index 52570f9..2144c2c 100644
+--- a/internal/web/translation/vi-VN.json
++++ b/internal/web/translation/vi-VN.json
+@@ -132,7 +132,9 @@
+     "themeLight": "Sáng",
+     "themeDark": "Tối",
+     "themeUltraDark": "Siêu tối",
+-    "themeSystem": "Hệ thống"
++    "themeSystem": "Hệ thống",
++    "dailyTraffic": "Lưu lượng hàng ngày",
++    "certs": "Certificates"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "Truy cập",
+       "yourBrand": "Thương hiệu của bạn ở đây",
+       "yourBrandText": "Đưa công ty bạn đến hàng nghìn quản trị viên máy chủ mở 3X-UI mỗi ngày."
++    },
++    "daily": {
++      "title": "Lưu lượng hàng ngày",
++      "intro": "Mức dùng hàng ngày theo máy khách"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
+index d10a4f9..8ef54db 100644
+--- a/internal/web/translation/zh-CN.json
++++ b/internal/web/translation/zh-CN.json
+@@ -132,7 +132,9 @@
+     "themeLight": "浅色",
+     "themeDark": "深色",
+     "themeUltraDark": "极致深色",
+-    "themeSystem": "跟随系统"
++    "themeSystem": "跟随系统",
++    "dailyTraffic": "每日流量",
++    "certs": "证书管理"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "访问",
+       "yourBrand": "您的品牌展示位",
+       "yourBrandText": "让每天打开 3X-UI 的数千名服务器管理员看到您的公司。"
++    },
++    "daily": {
++      "title": "每日流量",
++      "intro": "按客户端统计的每日用量"
++    },
++    "certs": {
++      "title": "证书管理"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
+index a736e06..92bf7d1 100644
+--- a/internal/web/translation/zh-TW.json
++++ b/internal/web/translation/zh-TW.json
+@@ -132,7 +132,9 @@
+     "themeLight": "淺色",
+     "themeDark": "深色",
+     "themeUltraDark": "極致深色",
+-    "themeSystem": "跟隨系統"
++    "themeSystem": "跟隨系統",
++    "dailyTraffic": "每日流量",
++    "certs": "憑證管理"
+   },
+   "pages": {
+     "login": {
+@@ -2699,6 +2701,13 @@
+       "visit": "造訪",
+       "yourBrand": "您的品牌展示位",
+       "yourBrandText": "讓每天打開 3X-UI 的數千名伺服器管理員看到您的公司。"
++    },
++    "daily": {
++      "title": "每日流量",
++      "intro": "按用戶端統計的每日用量"
++    },
++    "certs": {
++      "title": "憑證管理"
+     }
+   },
+   "tgbot": {
