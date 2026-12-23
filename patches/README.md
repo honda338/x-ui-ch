@@ -1,6 +1,6 @@
 # 面板补丁：每日流量页 + 屏蔽赞助商
 
-基于官方 [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) **v3.12.0** 的前端/后端补丁，
+基于官方 [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) **v3.13.0** 的前端/后端补丁，
 配合本仓库的 `x-ui_daily.sh` 采集器使用。
 
 ## 补丁内容
@@ -28,9 +28,9 @@
 ## 应用方式
 
 ```bash
-git clone --depth 1 --branch v3.12.0 https://github.com/MHSanaei/3x-ui.git 3x-ui
+git clone --depth 1 --branch v3.13.0 https://github.com/MHSanaei/3x-ui.git 3x-ui
 cd 3x-ui
-git apply /path/to/xui-ch-dailypage-v3.12.0.patch
+git apply --3way /path/to/xui-ch-panel-v3.13.0.patch
 cp /path/to/build.sh .
 ./build.sh --fe        # 先编前端再编 Go，产物 x-ui-musl
 ```
@@ -53,4 +53,26 @@ scp -C x-ui-musl root@<vps>:/root/xui-patch/x-ui.bin.musl
 服务器上备份原二进制 → 替换 `/usr/local/x-ui/x-ui` → `systemctl restart x-ui`，
 启动失败立即回滚到 `x-ui.bak.<时间戳>`。
 
-注意 `x-ui update` 会把二进制换回官方版，每日流量菜单随之消失，需要重新部署。
+注意 `x-ui update` 会把二进制和 `/usr/bin/x-ui` 中文菜单一起换回官方版，跑 `./repatch.sh` 即可自动恢复。
+
+## 官方更新后一键打补丁（repatch.sh）
+
+```bash
+./repatch.sh          # 自动：同版本→快路装回（~20s）；跨版本→全路重编（fetch tag→apply→npm install→build→deploy）
+./repatch.sh --force  # 强制重编部署
+./repatch.sh --cn     # 只恢复中文菜单
+```
+
+- 服务器版本 == 本地补丁基线、只是二进制被冲掉 → 装回 `/root/xui-patch/x-ui.bin`（校验 ELF + 接口 + 静态链接），失败自动回滚
+- 服务器跨版本 → 备份 x-ui.db → 拉 tag → 新分支打补丁 → 按需 npm install → `build.sh --fe` → `deploy.sh --fe --no-build`，冲突时停下等人解
+- 中文菜单源缓存在服务器 `/root/xui-ch/x-ui_CN.sh`（本机 `../x-ui_CN.sh`）
+- `deploy.sh`：`--fe` 前端+Go、`--no-build` 跳过编译；上传走 gzip -1 流式管道，远端校验静态链接
+- `push-dist.sh`：只改前端时走它，tar+gzip 传 dist 到 `/usr/local/x-ui/dist`，不重启不断流
+
+## 补丁文件
+
+| 文件 | 说明 |
+|---|---|
+| `xui-ch-panel-v3.13.0.patch` | 当前，v3.13.0 全量补丁（每日流量/证书页/网络监控/外置 dist/ops） |
+| `xui-ch-panel-v3.12.0.patch` | 历史 v3.12.0 |
+| `xui-ch-dailypage-v3.12.0.patch` | 历史 v3.12.0（仅每日流量） |

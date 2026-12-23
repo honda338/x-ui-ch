@@ -1,0 +1,5681 @@
+diff --git a/.gitignore b/.gitignore
+index dc327b6f..64d07b0d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -44,3 +44,12 @@ docker-compose.override.yml
+ 
+ # Ignore .env (Environment Variables) file
+ .env
++
++# local build toolchain / artifacts
++_tools/
++_gocache/
++x-ui-musl
++x-ui-linux
++x-ui-musl*
++x-ui-linux*
++xui-ch-dailypage-*.patch
+diff --git a/build.sh b/build.sh
+new file mode 100644
+index 00000000..31dabff0
+--- /dev/null
++++ b/build.sh
+@@ -0,0 +1,44 @@
++#!/usr/bin/env bash
++# 一键编译 x-ui-ch 面板补丁二进制（Linux x86_64，musl 全静态）
++#
++#   ./build.sh          只编 Go（前端 dist 已存在时用这个）
++#   ./build.sh --fe     先编前端再编 Go（改了 tsx/css/i18n 必须用这个）
++#
++# 产物：./x-ui-musl  → scp 到服务器 /root/xui-patch/x-ui.bin.musl
++set -e
++
++cd "$(dirname "$0")"
++ROOT="$PWD"                      # MSYS 格式 /d/...  给 PATH
++WINROOT="$(pwd -W)"              # Windows 格式 D:/...  给 GOCACHE / CC
++
++echo "== root: $WINROOT"
++
++if [ "${1:-}" = "--fe" ]; then
++  echo "== 1/2 前端构建"
++  ( cd frontend && npm run build )
++fi
++
++echo "== 编译 Go（musl 静态）"
++export PATH="$ROOT/_tools/go/bin:$PATH"
++export GOPROXY=https://goproxy.cn,direct
++export GOCACHE="$WINROOT/_gocache"
++export GOOS=linux GOARCH=amd64 CGO_ENABLED=1
++
++ZIG="$WINROOT/_tools/zig/zig.exe"
++[ -x "$ROOT/_tools/zig/zig.exe" ] || { echo "缺少 zig: $ZIG"; exit 1; }
++
++CC="$ZIG cc -target x86_64-linux-musl" \
++  go build -trimpath -ldflags '-s -w -linkmode external -extldflags "-static"' \
++  -o x-ui-musl .
++
++echo "== 校验"
++ls -lh x-ui-musl
++printf 'ELF magic : '; head -c 4 x-ui-musl | od -An -tx1
++printf 'daily api : '; grep -ac 'panel/api/daily/traffic' x-ui-musl || true
++printf 'daily page: '; grep -ac 'DailyPage-' x-ui-musl || true
++printf 'sponsors  : '; grep -ac 'SponsorSlot' x-ui-musl || true   # 期望 0（已屏蔽）
++
++echo
++echo "部署："
++echo "  scp -C x-ui-musl hermes-vps:/root/xui-patch/x-ui.bin.musl"
++echo "  ssh hermes-vps  # 然后按 SKILL.md 里的替换+回滚步骤"
+diff --git a/deploy.sh b/deploy.sh
+new file mode 100644
+index 00000000..078c91d6
+--- /dev/null
++++ b/deploy.sh
+@@ -0,0 +1,82 @@
++#!/usr/bin/env bash
++# 一键：编译 → 上传(IPv6直连) → 备份替换 → 重启 → 验证 → 失败自动回滚
++#   ./deploy.sh            只编 Go（没改前端）
++#   ./deploy.sh --fe       前端+Go（改了 tsx/css/i18n 用这个，也才多 3.5 秒）
++#   ./deploy.sh --no-build 跳过编译，直接传现有 x-ui-musl（已 build 过时省 5-90 秒）
++#   两个 flag 可叠加：./deploy.sh --fe --no-build
++# 只改前端时更快的路：push-dist.sh（传 dist 不重启，秒级、不断流）
++set -e
++cd "$(dirname "$0")"
++
++V6='2607:9d00:2000:204::67c3:909b'
++T0=$(date +%s)
++FE=0; NOBUILD=0
++for a in "$@"; do
++  case "$a" in
++    --fe) FE=1 ;;
++    --no-build) NOBUILD=1 ;;
++    *) echo "未知参数: $a"; exit 2 ;;
++  esac
++done
++
++echo "== 1/3 编译"
++if [ "$NOBUILD" = 1 ]; then
++  [ -f x-ui-musl ] || { echo "缺少 x-ui-musl，先 ./build.sh --fe"; exit 1; }
++  echo "跳过编译（--no-build）"
++elif [ "$FE" = 1 ]; then
++  ./build.sh --fe
++else
++  ./build.sh
++fi
++
++echo "== 2/3 上传（IPv6 直连，gzip -1 流式：101MB→40MB，37s→15s）"
++time gzip -1 -c x-ui-musl | ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" \
++  'cat > /root/xui-patch/x-ui.bin.incoming.gz && gunzip -f /root/xui-patch/x-ui.bin.incoming.gz'
++
++echo "== 3/3 部署+验证"
++ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
++set -e
++F=/root/xui-patch/x-ui.bin.incoming
++M=$(head -c 4 $F | od -An -tx1 | tr -d ' \n')
++[ "$M" = "7f454c46" ] || { echo "!! 不是 ELF ($M)，中止"; exit 1; }
++grep -aq 'panel/api/daily/traffic' $F || { echo "!! 缺 daily 接口，中止"; exit 1; }
++ldd $F 2>&1 | grep -q 'not a dynamic executable' || { echo "!! 动态链接（glibc），CentOS7 上起不来，中止"; exit 1; }
++TS=$(date +%Y%m%d_%H%M%S)
++cp -f /usr/local/x-ui/x-ui /usr/local/x-ui/x-ui.bak.$TS
++cp -f $F /usr/local/x-ui/x-ui && chmod 755 /usr/local/x-ui/x-ui
++mv -f $F /root/xui-patch/x-ui.bin            # 同步补丁源
++systemctl restart x-ui
++# 轮询等 active（最多 20s，每 0.5s 一次），而不是死等 10s
++UP=0
++for _ in $(seq 1 40); do
++  if systemctl is-active --quiet x-ui; then UP=1; break; fi
++  sleep 0.5
++done
++if [ "$UP" != 1 ]; then
++  echo "!! 启动失败，回滚"
++  systemctl status x-ui --no-pager -n 5 2>&1 | tail -5
++  cp -f /usr/local/x-ui/x-ui.bak.$TS /usr/local/x-ui/x-ui
++  systemctl restart x-ui; sleep 6
++  systemctl is-active x-ui && echo "已回滚到 $TS"
++  exit 1
++fi
++ls -1t /usr/local/x-ui/x-ui.bak.* 2>/dev/null | tail -n +3 | xargs -r rm -f
++echo "OK active  备份=x-ui.bak.$TS"
++# 验证放在同一个 ssh 会话里，少一次往返；HTTP 可能比 is-active 晚 1-2 秒，轮询等它
++CODE=000
++for _ in $(seq 1 20); do
++  CODE=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 https://127.0.0.1:2087/heat/ || true)
++  [ "$CODE" != "000" ] && break
++  sleep 1
++done
++echo "panel $CODE"
++[ "$CODE" != "000" ] || { echo "!! 面板 HTTP 没起来"; exit 1; }
++grep -ac 'DailyPage-' /usr/local/x-ui/x-ui | xargs echo 'DailyPage chunks:'
++REMOTE
++
++echo "== 总耗时 $(( $(date +%s) - T0 )) 秒"
++
++# --fe 时顺手把 dist 也刷新到外置目录（/usr/local/x-ui/dist），否则外置的旧 dist 会盖住新 embed 前端
++if [ "$FE" = 1 ] && [ -d internal/web/dist ]; then
++  bash push-dist.sh --no-build
++fi
+diff --git a/frontend/src/pages/certs/CertsPage.css b/frontend/src/pages/certs/CertsPage.css
+new file mode 100644
+index 00000000..2b19f1f8
+--- /dev/null
++++ b/frontend/src/pages/certs/CertsPage.css
+@@ -0,0 +1,330 @@
++/* 证书管理页 —— 结构对齐 DailyPage（.daily-inner 那一套） */
++
++.certs-page .certs-inner {
++  max-width: 1180px;
++  margin: 0 auto;
++  padding: 18px 20px 40px;
++}
++
++.certs-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 14px;
++}
++
++.certs-title {
++  margin-bottom: 2px !important;
++}
++
++/* ---------- 顶部统计 ---------- */
++.certs-stats {
++  display: grid;
++  grid-template-columns: repeat(4, 1fr);
++  gap: 10px;
++  margin-bottom: 18px;
++}
++
++.certs-stat :where(.ant-card-body) {
++  padding: 12px 14px;
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++
++.certs-stat-k {
++  font-size: 11.5px;
++  opacity: 0.6;
++}
++
++.certs-stat-v {
++  font-size: 24px;
++  font-weight: 700;
++  line-height: 1.2;
++  font-variant-numeric: tabular-nums;
++}
++
++.certs-stat-v.ok {
++  color: #22c55e;
++}
++
++.certs-stat-v.warn {
++  color: #f59e0b;
++}
++
++.certs-stat-v.hot {
++  color: #fb923c;
++}
++
++.certs-stat-v.bad {
++  color: #ef4444;
++}
++
++.certs-stat-d {
++  font-size: 11px;
++  opacity: 0.55;
++}
++
++.certs-stat-d.warn {
++  color: #f59e0b;
++  opacity: 1;
++}
++
++/* ---------- 分区标题 ---------- */
++.certs-section-title {
++  font-size: 13.5px;
++  font-weight: 650;
++  margin: 18px 2px 10px;
++  display: flex;
++  align-items: baseline;
++  gap: 10px;
++  flex-wrap: wrap;
++}
++
++.certs-section-sub {
++  font-size: 11.5px;
++  font-weight: 400;
++  opacity: 0.55;
++}
++
++/* ---------- 证书卡片 ---------- */
++.certs-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
++  gap: 12px;
++}
++
++.certs-card {
++  border-left: 3px solid #22c55e;
++  transition: transform 0.12s ease, box-shadow 0.12s ease;
++}
++
++.certs-card:hover {
++  transform: translateY(-1px);
++  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
++}
++
++.certs-card.lv-warn {
++  border-left-color: #f59e0b;
++}
++
++.certs-card.lv-hot {
++  border-left-color: #fb923c;
++}
++
++.certs-card.lv-bad {
++  border-left-color: #ef4444;
++}
++
++.certs-card :where(.ant-card-body) {
++  padding: 13px 15px 12px;
++}
++
++.certs-card-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px;
++  margin-bottom: 8px;
++}
++
++.certs-domain {
++  font-size: 14.5px;
++  font-weight: 650;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.certs-badge {
++  flex: none;
++  font-size: 11px;
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: rgba(34, 197, 94, 0.16);
++  color: #22c55e;
++  font-weight: 600;
++}
++
++.certs-badge.warn {
++  background: rgba(245, 158, 11, 0.16);
++  color: #f59e0b;
++}
++
++.certs-badge.hot {
++  background: rgba(251, 146, 60, 0.16);
++  color: #fb923c;
++}
++
++.certs-badge.bad {
++  background: rgba(239, 68, 68, 0.16);
++  color: #ef4444;
++}
++
++.certs-countdown {
++  display: flex;
++  align-items: baseline;
++  gap: 6px;
++  margin-bottom: 6px;
++}
++
++.certs-days {
++  font-size: 30px;
++  font-weight: 750;
++  line-height: 1;
++  font-variant-numeric: tabular-nums;
++  color: #22c55e;
++}
++
++.certs-days.warn {
++  color: #f59e0b;
++}
++
++.certs-days.hot {
++  color: #fb923c;
++}
++
++.certs-days.bad {
++  color: #ef4444;
++}
++
++.certs-countdown em {
++  font-style: normal;
++  font-size: 12px;
++  opacity: 0.6;
++}
++
++.certs-card-meta {
++  margin-top: 9px;
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  font-size: 12px;
++}
++
++.certs-card-meta > div {
++  display: flex;
++  align-items: baseline;
++  gap: 8px;
++  min-width: 0;
++}
++
++.certs-mk {
++  flex: none;
++  width: 44px;
++  font-size: 11px;
++  opacity: 0.5;
++}
++
++.certs-mono {
++  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
++  font-size: 11.5px;
++}
++
++.certs-path {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  opacity: 0.75;
++}
++
++.certs-sans {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  opacity: 0.75;
++}
++
++.certs-selfsign {
++  margin-left: 6px;
++  font-size: 10px;
++  line-height: 16px;
++  padding: 0 6px;
++}
++
++/* ---------- 探测表 ---------- */
++.certs-table-card :where(.ant-card-body) {
++  padding: 4px 8px;
++}
++
++.certs-live-cell {
++  display: flex;
++  flex-direction: column;
++  gap: 1px;
++  min-width: 0;
++}
++
++.certs-live-cell .certs-sans {
++  font-size: 10.5px;
++  opacity: 0.55;
++}
++
++.certs-exp {
++  display: flex;
++  align-items: baseline;
++  gap: 8px;
++}
++
++.certs-exp-date {
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++  opacity: 0.8;
++}
++
++.certs-exp-days {
++  font-size: 12px;
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++  color: #22c55e;
++}
++
++.certs-exp-days.warn {
++  color: #f59e0b;
++}
++
++.certs-exp-days.hot {
++  color: #fb923c;
++}
++
++.certs-exp-days.bad {
++  color: #ef4444;
++}
++
++.certs-dim {
++  font-size: 11.5px;
++  opacity: 0.5;
++  word-break: break-all;
++}
++
++/* ---------- 深色模式微调 ---------- */
++.certs-page.is-dark .certs-domain,
++.certs-page.is-ultra .certs-domain {
++  color: #e2e8f0;
++}
++
++.certs-page.is-ultra .certs-card {
++  background: rgba(30, 41, 59, 0.5);
++}
++
++@media (max-width: 760px) {
++  .certs-stats {
++    grid-template-columns: repeat(2, 1fr);
++  }
++
++  .certs-grid {
++    grid-template-columns: 1fr;
++  }
++}
++
++
++.certs-card-actions {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  flex: none;
++}
++
++.certs-renew-btn {
++  font-size: 12px;
++}
+diff --git a/frontend/src/pages/certs/CertsPage.tsx b/frontend/src/pages/certs/CertsPage.tsx
+new file mode 100644
+index 00000000..508e2bd6
+--- /dev/null
++++ b/frontend/src/pages/certs/CertsPage.tsx
+@@ -0,0 +1,355 @@
++import { useEffect, useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Button, Card, ConfigProvider, Empty, Layout, Progress, Spin, Table, Tag, Typography, message } from 'antd';
++import type { ColumnsType } from 'antd/es/table';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './CertsPage.css';
++
++interface CertEntry {
++  domain: string;
++  sans: string[] | null;
++  issuer: string;
++  notBefore: number;
++  notAfter: number;
++  daysLeft: number;
++  serial: string;
++  sourcePath: string;
++  kind: string;
++  selfSigned: boolean;
++}
++
++interface ProbeEntry {
++  host: string;
++  ok: boolean;
++  error?: string;
++  domain: string;
++  sans: string[] | null;
++  issuer: string;
++  notAfter: number;
++  daysLeft: number;
++  matched: boolean;
++}
++
++interface CertsPayload {
++  certs: CertEntry[];
++  probes: ProbeEntry[];
++  generatedAt: number;
++}
++
++type Level = 'ok' | 'warn' | 'hot' | 'bad';
++
++function levelOf(daysLeft: number): Level {
++  if (daysLeft < 0) return 'bad';
++  if (daysLeft <= 7) return 'bad';
++  if (daysLeft <= 14) return 'hot';
++  if (daysLeft <= 30) return 'warn';
++  return 'ok';
++}
++
++const LEVEL_TEXT: Record<Level, string> = {
++  ok: '正常',
++  warn: '关注',
++  hot: '临期',
++  bad: '紧急',
++};
++
++/** 证书有效期一般是 90 天，用 90 作进度基准 */
++const CERT_LIFESPAN_DAYS = 90;
++
++function fmtDate(unix: number): string {
++  if (!unix) return '—';
++  const d = new Date(unix * 1000);
++  const p = (n: number) => String(n).padStart(2, '0');
++  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
++}
++
++export default function CertsPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [payload, setPayload] = useState<CertsPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [renewing, setRenewing] = useState<string | null>(null);
++
++  const refresh = () => {
++    HttpUtil.get<CertsPayload>('/panel/api/certs/list', undefined, { silent: true })
++      .then((msg) => {
++        if (msg?.success && msg.obj) setPayload(msg.obj);
++      })
++      .catch(() => undefined);
++  };
++
++  const renew = async (domain: string) => {
++    if (renewing) return;
++    setRenewing(domain);
++    try {
++      const msg = await HttpUtil.post<{ output?: string; nginxReloaded?: boolean }>('/panel/api/certs/renew', { domain });
++      const obj = msg?.obj as { output?: string; nginxReloaded?: boolean } | undefined;
++      if (msg?.success) {
++        message.success(`${domain} 续签成功${obj?.nginxReloaded ? '，nginx 已 reload' : ''}`);
++        window.setTimeout(refresh, 1500);
++      } else {
++        message.error(`${domain} 续签失败${msg?.msg ? '：' + msg.msg : ''}`);
++      }
++    } catch {
++      message.error(`${domain} 续签请求失败`);
++    } finally {
++      setRenewing(null);
++    }
++  };
++
++  useEffect(() => {
++    let alive = true;
++    HttpUtil.get<CertsPayload>('/panel/api/certs/list', undefined, { silent: true })
++      .then((msg) => {
++        if (!alive) return;
++        if (msg?.success && msg.obj) {
++          setPayload(msg.obj);
++        } else {
++          setPayload({ certs: [], probes: [], generatedAt: 0 });
++        }
++      })
++      .catch(() => {
++        if (alive) setPayload({ certs: [], probes: [], generatedAt: 0 });
++      })
++      .finally(() => {
++        if (alive) setLoading(false);
++      });
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  const certs = payload?.certs ?? [];
++  const probes = payload?.probes ?? [];
++
++  const urgent = useMemo(() => {
++    if (!certs.length) return null;
++    return certs.reduce((min, c) => (c.daysLeft < min.daysLeft ? c : min), certs[0]);
++  }, [certs]);
++
++  const mismatchCount = probes.filter((p) => p.ok && !p.matched).length;
++  const failCount = probes.filter((p) => !p.ok).length;
++  const expiringSoon = certs.filter((c) => c.daysLeft <= 30).length;
++
++  const pageClass = ['certs-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  const probeColumns: ColumnsType<ProbeEntry> = [
++    {
++      title: '域名',
++      dataIndex: 'host',
++      key: 'host',
++      width: 210,
++      render: (v: string) => <span className="certs-mono">{v}</span>,
++    },
++    {
++      title: '线上证书',
++      key: 'live',
++      render: (_: unknown, r: ProbeEntry) => {
++        if (!r.ok) return <Tag color="default">无法连接</Tag>;
++        return (
++          <div className="certs-live-cell">
++            <span className="certs-mono">{r.domain}</span>
++            {r.sans && r.sans.length > 0 && (
++              <span className="certs-sans" title={r.sans.join(', ')}>
++                SAN: {r.sans.slice(0, 2).join(', ')}
++                {r.sans.length > 2 ? ` +${r.sans.length - 2}` : ''}
++              </span>
++            )}
++          </div>
++        );
++      },
++    },
++    {
++      title: '签发者',
++      dataIndex: 'issuer',
++      key: 'issuer',
++      width: 170,
++      render: (v: string, r: ProbeEntry) => (r.ok ? v : '—'),
++    },
++    {
++      title: '到期',
++      key: 'expiry',
++      width: 190,
++      render: (_: unknown, r: ProbeEntry) => {
++        if (!r.ok) return <span className="certs-dim">{r.error || '—'}</span>;
++        const lv = levelOf(r.daysLeft);
++        return (
++          <div className="certs-exp">
++            <span className="certs-exp-date">{fmtDate(r.notAfter)}</span>
++            <span className={`certs-exp-days ${lv}`}>{r.daysLeft} 天</span>
++          </div>
++        );
++      },
++    },
++    {
++      title: '状态',
++      key: 'status',
++      width: 120,
++      render: (_: unknown, r: ProbeEntry) => {
++        if (!r.ok) return <Tag color="default">探测失败</Tag>;
++        if (!r.matched) return <Tag color="red">域名不匹配</Tag>;
++        if (r.daysLeft <= 7) return <Tag color="red">即将过期</Tag>;
++        if (r.daysLeft <= 30) return <Tag color="orange">临期</Tag>;
++        return <Tag color="green">正常</Tag>;
++      },
++    },
++  ];
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="certs-inner">
++              <div className="certs-header">
++                <div>
++                  <Typography.Title level={3} className="certs-title">
++                    {t('pages.certs.title', '证书管理')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    服务器上所有证书文件 + 每个域名的线上实际下发情况
++                  </Typography.Text>
++                </div>
++              </div>
++
++              <Spin spinning={loading} delay={150}>
++                {!loading && !certs.length ? (
++                  <Empty description="未找到证书文件" />
++                ) : (
++                  <>
++                    <div className="certs-stats">
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">证书文件</span>
++                        <span className="certs-stat-v">{certs.length}</span>
++                        <span className="certs-stat-d">去重后（按序列号）</span>
++                      </Card>
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">最快到期</span>
++                        <span className={`certs-stat-v ${urgent ? levelOf(urgent.daysLeft) : ''}`}>
++                          {urgent ? `${urgent.daysLeft} 天` : '—'}
++                        </span>
++                        <span className="certs-stat-d">{urgent?.domain ?? '—'}</span>
++                      </Card>
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">30 天内到期</span>
++                        <span className={`certs-stat-v ${expiringSoon ? 'warn' : ''}`}>{expiringSoon}</span>
++                        <span className="certs-stat-d">需要提前续期</span>
++                      </Card>
++                      <Card size="small" className="certs-stat">
++                        <span className="certs-stat-k">探测域名</span>
++                        <span className="certs-stat-v">{probes.length}</span>
++                        <span className={`certs-stat-d ${mismatchCount || failCount ? 'warn' : ''}`}>
++                          {mismatchCount ? `${mismatchCount} 个不匹配` : ''}
++                          {mismatchCount && failCount ? ' · ' : ''}
++                          {failCount ? `${failCount} 个失败` : ''}
++                          {!mismatchCount && !failCount ? '全部正常' : ''}
++                        </span>
++                      </Card>
++                    </div>
++
++                    <div className="certs-section-title">证书文件</div>
++                    <div className="certs-grid">
++                      {certs.map((c) => {
++                        const lv = levelOf(c.daysLeft);
++                        const elapsed = Math.max(
++                          0,
++                          Math.min(100, ((CERT_LIFESPAN_DAYS - c.daysLeft) / CERT_LIFESPAN_DAYS) * 100),
++                        );
++                        return (
++                          <Card size="small" key={c.serial} className={`certs-card lv-${lv}`}>
++                            <div className="certs-card-head">
++                              <span className="certs-domain" title={c.sourcePath}>
++                                {c.domain}
++                              </span>
++                              <span className="certs-card-actions">
++                                {c.kind === 'acme' && !c.selfSigned && (
++                                  <Button
++                                    size="small"
++                                    className="certs-renew-btn"
++                                    loading={renewing === c.domain}
++                                    onClick={() => renew(c.domain)}
++                                  >
++                                    立即续签
++                                  </Button>
++                                )}
++                                <span className={`certs-badge ${lv}`}>{LEVEL_TEXT[lv]}</span>
++                              </span>
++                            </div>
++                            <div className="certs-countdown">
++                              <span className={`certs-days ${lv}`}>{c.daysLeft < 0 ? '已过期' : c.daysLeft}</span>
++                              {c.daysLeft >= 0 && <em>天后到期</em>}
++                            </div>
++                            <Progress
++                              percent={elapsed}
++                              showInfo={false}
++                              strokeColor={
++                                lv === 'bad' ? '#ef4444' : lv === 'hot' ? '#fb923c' : lv === 'warn' ? '#f59e0b' : '#22c55e'
++                              }
++                              trailColor="rgba(148,163,184,.18)"
++                              size="small"
++                            />
++                            <div className="certs-card-meta">
++                              <div>
++                                <span className="certs-mk">签发者</span>
++                                <span>{c.issuer}</span>
++                                {c.selfSigned && <Tag className="certs-selfsign">自签</Tag>}
++                              </div>
++                              <div>
++                                <span className="certs-mk">有效期</span>
++                                <span>
++                                  {fmtDate(c.notBefore)} → {fmtDate(c.notAfter)}
++                                </span>
++                              </div>
++                              <div>
++                                <span className="certs-mk">来源</span>
++                                <span className="certs-mono certs-path" title={c.sourcePath}>
++                                  {c.sourcePath}
++                                </span>
++                              </div>
++                              {c.sans && c.sans.length > 0 && (
++                                <div>
++                                  <span className="certs-mk">SAN</span>
++                                  <span className="certs-sans" title={c.sans.join(', ')}>
++                                    {c.sans.slice(0, 3).join(', ')}
++                                    {c.sans.length > 3 ? ` +${c.sans.length - 3}` : ''}
++                                  </span>
++                                </div>
++                              )}
++                            </div>
++                          </Card>
++                        );
++                      })}
++                    </div>
++
++                    <div className="certs-section-title">
++                      线上实际证书
++                      <span className="certs-section-sub">
++                        从服务器直接 TLS 握手抓取，能看出 CF 代理后真实下发的是哪张
++                      </span>
++                    </div>
++                    <Card size="small" className="certs-table-card">
++                      <Table<ProbeEntry>
++                        rowKey="host"
++                        size="small"
++                        pagination={false}
++                        columns={probeColumns}
++                        dataSource={probes}
++                        scroll={{ x: 900 }}
++                      />
++                    </Card>
++                  </>
++                )}
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++    </ConfigProvider>
++  );
++}
+diff --git a/frontend/src/pages/daily/DailyPage.css b/frontend/src/pages/daily/DailyPage.css
+new file mode 100644
+index 00000000..fe291289
+--- /dev/null
++++ b/frontend/src/pages/daily/DailyPage.css
+@@ -0,0 +1,559 @@
++.daily-page .daily-inner {
++  padding: 20px 24px 28px;
++  max-width: 1180px;
++  margin: 0 auto;
++}
++
++.daily-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 16px;
++  flex-wrap: wrap;
++}
++
++.daily-title {
++  margin: 0 0 4px !important;
++}
++
++.daily-cards {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 12px;
++  margin-bottom: 14px;
++}
++
++.daily-card :where(.ant-card-body) {
++  padding: 14px 16px 13px;
++}
++
++.daily-k {
++  display: block;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-v {
++  display: block;
++  margin-top: 6px;
++  font-size: 25px;
++  font-weight: 650;
++  letter-spacing: -0.8px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.15;
++}
++
++.daily-v em {
++  font-size: 12px;
++  font-weight: 500;
++  font-style: normal;
++  opacity: 0.55;
++  margin-left: 4px;
++  letter-spacing: 0;
++}
++
++.daily-d {
++  display: inline-block;
++  margin-top: 5px;
++  font-size: 12px;
++  opacity: 0.62;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-d b {
++  font-weight: 600;
++}
++
++.daily-d.worse b {
++  color: #ef4444;
++}
++
++.daily-d.better b {
++  color: #22c55e;
++}
++
++.daily-chart-card :where(.ant-card-body) {
++  padding: 8px 8px 2px;
++}
++
++.daily-svg {
++  display: block;
++  width: 100%;
++  height: auto;
++  overflow: visible;
++}
++
++.daily-grid {
++  stroke: currentColor;
++  stroke-opacity: 0.14;
++  stroke-dasharray: 2 4;
++}
++
++.daily-axl {
++  fill: currentColor;
++  fill-opacity: 0.55;
++  font-size: 10.5px;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-val {
++  fill: currentColor;
++  fill-opacity: 0.9;
++  font-size: 10.5px;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-bar {
++  cursor: pointer;
++  opacity: 0.92;
++  transition: opacity 0.13s ease;
++}
++
++.daily-bar.is-dim {
++  opacity: 0.14;
++}
++
++.daily-bar.is-focus {
++  opacity: 1;
++}
++
++.daily-legend {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 18px;
++  padding: 12px 4px 0;
++  font-size: 13px;
++}
++
++.daily-lg {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  cursor: pointer;
++  user-select: none;
++  padding: 2px 5px;
++  border-radius: 5px;
++  transition: background 0.12s ease, opacity 0.12s ease;
++}
++
++.daily-lg:hover {
++  background: rgba(127, 127, 127, 0.1);
++}
++
++.daily-lg.off {
++  opacity: 0.35;
++  text-decoration: line-through;
++}
++
++.daily-lg i {
++  width: 9px;
++  height: 9px;
++  border-radius: 2.5px;
++  display: block;
++  flex: 0 0 auto;
++}
++
++.daily-lg b {
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-pct {
++  opacity: 0.55;
++  font-variant-numeric: tabular-nums;
++}
++
++@media (max-width: 720px) {
++  .daily-cards {
++    grid-template-columns: 1fr;
++  }
++
++  .daily-page .daily-inner {
++    padding: 14px 12px 22px;
++  }
++}
++
++/* ---------- 套餐用量卡 ---------- */
++.daily-plan-card {
++  margin-bottom: 10px;
++}
++
++.daily-plan-card :where(.ant-card-body) {
++  padding: 14px 16px 12px;
++}
++
++.daily-plan-top {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 12px;
++  flex-wrap: wrap;
++}
++
++.daily-plan-k {
++  display: block;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-plan-v {
++  display: block;
++  margin-top: 4px;
++  font-size: 30px;
++  font-weight: 700;
++  letter-spacing: -1px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1.1;
++}
++
++.daily-plan-v em {
++  font-size: 13px;
++  font-weight: 500;
++  font-style: normal;
++  opacity: 0.55;
++  margin-left: 5px;
++  letter-spacing: 0;
++}
++
++.daily-badge {
++  font-size: 11.5px;
++  padding: 3px 9px;
++  border-radius: 20px;
++  font-weight: 600;
++}
++
++.daily-badge.ok {
++  background: rgba(34, 197, 94, 0.14);
++  color: #22c55e;
++}
++
++.daily-badge.warn {
++  background: rgba(245, 158, 11, 0.16);
++  color: #f59e0b;
++}
++
++.daily-badge.bad {
++  background: rgba(239, 68, 68, 0.16);
++  color: #ef4444;
++}
++
++.daily-track {
++  position: relative;
++  height: 12px;
++  border-radius: 6px;
++  background: rgba(127, 127, 127, 0.12);
++  margin: 13px 0 10px;
++  overflow: hidden;
++}
++
++.daily-track-fill {
++  position: absolute;
++  inset: 0 auto 0 0;
++  border-radius: 6px;
++  min-width: 3px;
++}
++
++.daily-track-fill.ok {
++  background: linear-gradient(90deg, #22c55e, #4ade80);
++}
++
++.daily-track-fill.warn {
++  background: linear-gradient(90deg, #f59e0b, #fbbf24);
++}
++
++.daily-track-fill.bad {
++  background: linear-gradient(90deg, #ef4444, #f87171);
++}
++
++.daily-track-ghost {
++  position: absolute;
++  inset: 0 auto 0 0;
++  border-radius: 6px;
++  background: repeating-linear-gradient(
++    45deg,
++    rgba(127, 127, 127, 0.45) 0 5px,
++    transparent 5px 10px
++  );
++}
++
++.daily-track-mark {
++  position: absolute;
++  top: -3px;
++  bottom: -3px;
++  width: 2px;
++  background: currentColor;
++  opacity: 0.45;
++  border-radius: 2px;
++}
++
++.daily-plan-foot {
++  display: flex;
++  gap: 22px;
++  flex-wrap: wrap;
++  font-size: 12px;
++  opacity: 0.62;
++}
++
++.daily-plan-foot b {
++  opacity: 1;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++
++/* ---------- 日历热力图 ---------- */
++.daily-cal-card {
++  margin-bottom: 10px;
++}
++
++.daily-cal-card :where(.ant-card-body) {
++  padding: 12px 12px 14px;
++}
++
++.daily-cal-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin: 0 4px 12px;
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.daily-cal-legend {
++  display: flex;
++  align-items: center;
++  gap: 4px;
++  font-size: 11px;
++  font-weight: 400;
++  opacity: 0.62;
++}
++
++.daily-cal-legend i {
++  width: 12px;
++  height: 12px;
++  border-radius: 3px;
++  display: block;
++}
++
++.daily-cal-sw0 {
++  background: rgba(127, 127, 127, 0.12);
++}
++
++.daily-cal {
++  display: grid;
++  grid-template-columns: repeat(7, minmax(0, 1fr));
++  gap: 6px;
++  padding: 0 4px;
++}
++
++.daily-cal-h {
++  font-size: 11px;
++  opacity: 0.55;
++  text-align: center;
++  padding-bottom: 2px;
++}
++
++.daily-hcell {
++  border-radius: 8px;
++  padding: 6px 8px 7px;
++  min-height: 52px;
++  background: rgba(127, 127, 127, 0.08);
++  transition:
++    transform 0.1s ease,
++    box-shadow 0.1s ease;
++}
++
++.daily-hcell.on:hover {
++  transform: translateY(-1px);
++  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
++}
++
++.daily-hcell-d {
++  font-size: 11.5px;
++  font-weight: 600;
++  opacity: 0.85;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hcell-v {
++  display: block;
++  margin-top: 3px;
++  font-size: 11px;
++  font-variant-numeric: tabular-nums;
++  opacity: 0.9;
++}
++
++.daily-hcell.peak .daily-hcell-d::after {
++  content: " ▲";
++  font-size: 9px;
++  opacity: 0.8;
++}
++
++@media (max-width: 720px) {
++  .daily-cal {
++    gap: 4px;
++  }
++
++  .daily-hcell {
++    min-height: 44px;
++    padding: 4px 5px 5px;
++  }
++
++  .daily-hcell-v {
++    font-size: 10px;
++  }
++}
++
++/* ---------- 每日配额线 ---------- */
++.daily-quota-line {
++  stroke: #f59e0b;
++  stroke-width: 1.2;
++  stroke-dasharray: 5 4;
++  opacity: 0.75;
++}
++
++.daily-quota-label {
++  fill: #f59e0b;
++  font-size: 10px;
++  opacity: 0.85;
++}
++
++.daily-val.is-over {
++  fill: #ef4444;
++}
++
++/* ---------- 时段分布 ---------- */
++.daily-hour-card {
++  margin-bottom: 10px;
++}
++
++.daily-hour-card :where(.ant-card-body) {
++  padding: 12px 14px 6px;
++}
++
++.daily-hour-head {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 12px;
++  flex-wrap: wrap;
++  margin-bottom: 10px;
++}
++
++.daily-hour-head > span:first-child {
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.daily-hour-sub {
++  font-size: 11.5px;
++  opacity: 0.62;
++}
++
++.daily-hour-bars {
++  display: grid;
++  grid-template-columns: repeat(24, 1fr);
++  gap: 3px;
++  align-items: end;
++  height: 110px;
++  padding: 0 2px;
++}
++
++.daily-hour-col {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  justify-content: flex-end;
++  height: 100%;
++  gap: 4px;
++}
++
++.daily-hour-bar {
++  width: 100%;
++  border-radius: 3px 3px 1px 1px;
++  background: rgba(236, 72, 153, 0.55);
++  min-height: 2px;
++  transition: background 0.12s ease;
++}
++
++.daily-hour-col:hover .daily-hour-bar {
++  background: rgba(236, 72, 153, 0.95);
++}
++
++.daily-hour-bar.peak {
++  background: #ec4899;
++  box-shadow: 0 0 8px rgba(236, 72, 153, 0.5);
++}
++
++.daily-hour-x {
++  font-size: 9.5px;
++  opacity: 0.5;
++  font-variant-numeric: tabular-nums;
++  height: 12px;
++  line-height: 12px;
++}
++
++/* ---------- 服务器健康 ---------- */
++.daily-health-card {
++  margin-bottom: 10px;
++}
++
++.daily-health-card :where(.ant-card-body) {
++  padding: 12px 14px 13px;
++}
++
++.daily-health-head {
++  font-size: 13px;
++  font-weight: 600;
++  margin-bottom: 10px;
++}
++
++.daily-health-grid {
++  display: grid;
++  grid-template-columns: repeat(4, 1fr);
++  gap: 12px;
++}
++
++.daily-health-item {
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++}
++
++.daily-hk {
++  font-size: 11.5px;
++  opacity: 0.6;
++}
++
++.daily-hv {
++  font-size: 17px;
++  font-weight: 650;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hd {
++  font-size: 11px;
++  opacity: 0.55;
++  font-variant-numeric: tabular-nums;
++}
++
++.daily-hd.warn {
++  color: #f59e0b;
++  opacity: 1;
++}
++
++.daily-hd.bad {
++  color: #ef4444;
++  opacity: 1;
++}
++
++@media (max-width: 720px) {
++  .daily-health-grid {
++    grid-template-columns: repeat(2, 1fr);
++  }
++
++  .daily-hour-bars {
++    height: 80px;
++  }
++}
+diff --git a/frontend/src/pages/daily/DailyPage.tsx b/frontend/src/pages/daily/DailyPage.tsx
+new file mode 100644
+index 00000000..055821cd
+--- /dev/null
++++ b/frontend/src/pages/daily/DailyPage.tsx
+@@ -0,0 +1,693 @@
++import { useEffect, useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Card, ConfigProvider, Empty, Layout, Segmented, Spin, Typography } from 'antd';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './DailyPage.css';
++
++interface DailyRow {
++  day: string;
++  email: string;
++  up: number;
++  down: number;
++}
++
++interface DailyHourlyRow {
++  hour: string;
++  email: string;
++  up: number;
++  down: number;
++}
++
++interface DailyPayload {
++  rows: DailyRow[];
++  hourly?: DailyHourlyRow[];
++  dbPath: string;
++  available: boolean;
++  error?: string;
++  generatedAt: number;
++}
++
++interface CertInfo {
++  domain: string;
++  notAfter: number;
++  daysLeft: number;
++}
++
++interface HealthPayload {
++  diskTotal: number;
++  diskFree: number;
++  memTotal: number;
++  memAvail: number;
++  load1: number;
++  load5: number;
++  load15: number;
++  uptimeSec: number;
++  certs: CertInfo[];
++}
++
++type Granularity = 'day' | 'week' | 'month';
++
++interface Bucket {
++  key: string;
++  label: string;
++  total: number;
++  parts: Record<string, { up: number; down: number; total: number }>;
++}
++
++const GIB = 1024 ** 3;
++const PALETTE = ['#ec4899', '#38bdf8', '#f59e0b', '#a3e635', '#a78bfa', '#fb923c', '#f43f5e', '#2dd4bf'];
++/** 套餐月流量上限（TB） */
++const PLAN_TB = 2;
++const PLAN_BYTES = PLAN_TB * 1024 * GIB;
++/** 每人每日流量配额（GB），柱顶合计超过 配额×人数 时标红 */
++const DAILY_QUOTA_GB = 20;
++const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
++
++const gb = (bytes: number): string => (bytes / GIB).toFixed(2);
++/** 自适应：<1GB 保留两位小数，>=1GB 取整；避免 0.96GB 被 split('.')[0] 截成 0 */
++const fmtGB = (bytes: number): string => {
++  const v = bytes / GIB;
++  return v < 1 ? v.toFixed(2) : v.toFixed(0);
++};
++
++function ymd(d: Date): string {
++  const m = String(d.getMonth() + 1).padStart(2, '0');
++  const day = String(d.getDate()).padStart(2, '0');
++  return `${d.getFullYear()}-${m}-${day}`;
++}
++
++function niceScale(rawMax: number, ticks: number): { step: number; max: number } {
++  const raw = rawMax / ticks;
++  const exp = Math.floor(Math.log10(raw || 1));
++  const f = raw / Math.pow(10, exp);
++  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
++  const step = nf * Math.pow(10, exp);
++  return { step, max: step * ticks };
++}
++
++function bucketize(rows: DailyRow[], emails: string[], mode: Granularity): Bucket[] {
++  const map = new Map<string, Bucket>();
++
++  rows.forEach((r) => {
++    const dt = new Date(`${r.day}T00:00:00`);
++    let key: string;
++    let label: string;
++    if (mode === 'day') {
++      key = r.day;
++      label = r.day.slice(5).replace('-', '/');
++    } else if (mode === 'week') {
++      const dow = (dt.getDay() + 6) % 7;
++      const mon = new Date(dt);
++      mon.setDate(dt.getDate() - dow);
++      key = ymd(mon);
++      label = key.slice(5).replace('-', '/');
++    } else {
++      key = r.day.slice(0, 7);
++      label = `${Number(key.slice(5))}月`;
++    }
++    if (!map.has(key)) {
++      const parts: Bucket['parts'] = {};
++      emails.forEach((e) => {
++        parts[e] = { up: 0, down: 0, total: 0 };
++      });
++      map.set(key, { key, label, total: 0, parts });
++    }
++    const bucket = map.get(key);
++    if (!bucket) return;
++    if (!bucket.parts[r.email]) {
++      bucket.parts[r.email] = { up: 0, down: 0, total: 0 };
++    }
++    const p = bucket.parts[r.email];
++    p.up += r.up;
++    p.down += r.down;
++    p.total = p.up + p.down;
++  });
++
++  return [...map.values()]
++    .sort((a, b) => (a.key < b.key ? -1 : 1))
++    .map((b) => {
++      b.total = emails.reduce((s, e) => s + (b.parts[e]?.total ?? 0), 0);
++      return b;
++    });
++}
++
++export default function DailyPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [payload, setPayload] = useState<DailyPayload | null>(null);
++  const [health, setHealth] = useState<HealthPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [range, setRange] = useState<Granularity>('day');
++  const [hidden, setHidden] = useState<string[]>([]);
++  const [focus, setFocus] = useState<string | null>(null);
++
++  useEffect(() => {
++    let alive = true;
++    HttpUtil.get<DailyPayload>('/panel/api/daily/traffic', undefined, { silent: true })
++      .then((msg) => {
++        if (!alive) return;
++        if (msg?.success && msg.obj) {
++          setPayload(msg.obj);
++        } else {
++          setPayload({ rows: [], dbPath: '', available: false, error: msg?.msg || 'load failed', generatedAt: 0 });
++        }
++      })
++      .catch(() => {
++        if (alive) setPayload({ rows: [], dbPath: '', available: false, error: 'network error', generatedAt: 0 });
++      })
++      .finally(() => {
++        if (alive) setLoading(false);
++      });
++
++    HttpUtil.get<HealthPayload>('/panel/api/daily/health', undefined, { silent: true })
++      .then((msg) => {
++        if (alive && msg?.success && msg.obj) setHealth(msg.obj);
++      })
++      .catch(() => undefined);
++
++    return () => {
++      alive = false;
++    };
++  }, []);
++
++  const emails = useMemo(() => {
++    const set = new Set<string>();
++    (payload?.rows ?? []).forEach((r) => set.add(r.email));
++    return [...set].sort();
++  }, [payload]);
++
++  const visible = useMemo(() => emails.filter((e) => !hidden.includes(e)), [emails, hidden]);
++  const colorOf = (email: string): string => PALETTE[Math.max(0, emails.indexOf(email)) % PALETTE.length];
++
++  const buckets = useMemo(
++    () => bucketize(payload?.rows ?? [], visible.length ? visible : emails, range),
++    [payload, visible, emails, range],
++  );
++
++  const dayBuckets = useMemo(() => bucketize(payload?.rows ?? [], emails, 'day'), [payload, emails]);
++  const allDays = useMemo(() => dayBuckets.reduce((s, b) => s + b.total, 0), [dayBuckets]);
++  const today = dayBuckets[dayBuckets.length - 1];
++  const prevDay = dayBuckets[dayBuckets.length - 2];
++  const last7 = dayBuckets.slice(-7).reduce((s, b) => s + b.total, 0);
++  const deltaPct = prevDay && prevDay.total > 0 && today ? ((today.total - prevDay.total) / prevDay.total) * 100 : 0;
++
++  const totalsByClient = useMemo(() => {
++    const out: Record<string, number> = {};
++    emails.forEach((e) => {
++      out[e] = (payload?.rows ?? []).reduce((s, r) => (r.email === e ? s + r.up + r.down : s), 0);
++    });
++    return out;
++  }, [payload, emails]);
++
++  const sumAll = Object.values(totalsByClient).reduce((a, b) => a + b, 0) || 1;
++
++  // 套餐用量：以最新有数据的那天所属月份为准
++  const monthStat = useMemo(() => {
++    const last = dayBuckets[dayBuckets.length - 1];
++    if (!last) return null;
++    const monthPrefix = last.key.slice(0, 7);
++    const [y, m] = monthPrefix.split('-').map(Number);
++    const monthDays = new Date(y, m, 0).getDate();
++    const elapsed = Math.max(1, Number(last.key.slice(8, 10)));
++    const used = dayBuckets
++      .filter((b) => b.key.startsWith(monthPrefix))
++      .reduce((s, b) => s + b.total, 0);
++    const dailyAvg = used / elapsed;
++    const forecast = dailyAvg * monthDays;
++    const pct = (used / PLAN_BYTES) * 100;
++    const fPct = (forecast / PLAN_BYTES) * 100;
++    const level: 'ok' | 'warn' | 'bad' = fPct > 100 ? 'bad' : fPct > 80 ? 'warn' : 'ok';
++    const label = fPct > 100 ? '预计超量' : fPct > 80 ? '接近上限' : '安全';
++    return {
++      monthDays,
++      elapsed,
++      used,
++      dailyAvg,
++      forecast,
++      pct,
++      fPct,
++      level,
++      label,
++      remainDays: Math.max(0, monthDays - elapsed),
++    };
++  }, [dayBuckets]);
++
++  // 日历：一格一天
++  const calendar = useMemo(() => {
++    const last = dayBuckets[dayBuckets.length - 1];
++    if (!last) return { cells: [] as Array<{ d: number; v: number } | null>, maxV: 0, title: '' };
++    const [y, m] = last.key.slice(0, 7).split('-').map(Number);
++    const total = new Date(y, m, 0).getDate();
++    const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7;
++    const valueByDay = new Map(dayBuckets.map((b) => [b.key, b.total]));
++    const maxV = Math.max(...dayBuckets.map((b) => b.total), 0);
++    const cells: Array<{ d: number; v: number } | null> = [];
++    for (let i = 0; i < lead; i += 1) cells.push(null);
++    for (let d = 1; d <= total; d += 1) {
++      const key = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
++      cells.push({ d, v: valueByDay.get(key) ?? 0 });
++    }
++    return { cells, maxV, title: `${y} 年 ${m} 月` };
++  }, [dayBuckets]);
++
++  // 时段分布：把 hourly 压成 0-23 点的「日均」
++  const hourlyProfile = useMemo(() => {
++    const hourly = payload?.hourly ?? [];
++    if (!hourly.length) return null;
++    const daySet = new Set(hourly.map((r) => r.hour.slice(0, 10)));
++    const dayCount = Math.max(1, daySet.size);
++    const byHour = new Map<number, number>();
++    hourly.forEach((r) => {
++      const h = Number(r.hour.slice(11, 13));
++      byHour.set(h, (byHour.get(h) ?? 0) + r.up + r.down);
++    });
++    const slots = Array.from({ length: 24 }, (_, i) => ({ hour: i, avg: (byHour.get(i) ?? 0) / dayCount }));
++    const maxAvg = Math.max(...slots.map((s) => s.avg), 1);
++    const peak = slots.reduce((best, s) => (s.avg > best.avg ? s : best), slots[0]);
++    return { slots, maxAvg, dayCount, peak };
++  }, [payload]);
++
++  // 健康：最紧急的证书
++  const urgentCert = useMemo(() => {
++    const certs = health?.certs ?? [];
++    if (!certs.length) return null;
++    return certs.reduce((min, c) => (c.daysLeft < min.daysLeft ? c : min), certs[0]);
++  }, [health]);
++
++  // ---- chart geometry ----
++  const W = 960;
++  const H = 340;
++  const L = 58;
++  const R = 14;
++  const T = 34;
++  const B = 44;
++  const iw = W - L - R;
++  const ih = H - T - B;
++
++  const peak = buckets.reduce((max, b) => {
++    const s = visible.reduce((acc, e) => acc + (b.parts[e]?.total ?? 0), 0);
++    return Math.max(max, s / GIB);
++  }, 0);
++  // 顶部留 15% 余量，柱顶数值才不会贴到上边框
++  const { step: yStep, max: yMax } = niceScale((peak || 1) * 1.15, 5);
++  const yOf = (v: number): number => T + ih - (v / (yMax * GIB)) * ih;
++
++  const step = buckets.length ? iw / buckets.length : iw;
++  const bw = Math.min(52, step * 0.5);
++  const quotaBytes = DAILY_QUOTA_GB * GIB * Math.max(1, visible.length);
++
++  const pageClass = ['daily-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="daily-inner">
++              <div className="daily-header">
++                <div>
++                  <Typography.Title level={3} className="daily-title">
++                    {t('pages.daily.title', '每日流量')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    {payload?.dbPath ? `数据源 ${payload.dbPath}` : '按客户端统计的每日用量'}
++                  </Typography.Text>
++                </div>
++                <Segmented<Granularity>
++                  value={range}
++                  onChange={(v) => setRange(v)}
++                  options={[
++                    { label: '日常', value: 'day' },
++                    { label: '每周', value: 'week' },
++                    { label: '每月', value: 'month' },
++                  ]}
++                />
++              </div>
++
++              <Spin spinning={loading} delay={150}>
++                {!loading && !payload?.available ? (
++                  <Empty description={payload?.error || '未找到采集数据'} />
++                ) : (
++                  <>
++                    {monthStat && (
++                      <Card size="small" className="daily-plan-card">
++                        <div className="daily-plan-top">
++                          <div>
++                            <span className="daily-plan-k">本月套餐用量</span>
++                            <span className="daily-plan-v">
++                              {gb(monthStat.used)}
++                              <em>/ {PLAN_TB} TB</em>
++                            </span>
++                          </div>
++                          <span className={`daily-badge ${monthStat.level}`}>
++                            {monthStat.label} · 已用 {monthStat.pct.toFixed(1)}%
++                          </span>
++                        </div>
++                        <div className="daily-track">
++                          <div
++                            className={`daily-track-fill ${monthStat.level}`}
++                            style={{ width: `${Math.min(monthStat.pct, 100).toFixed(2)}%` }}
++                          />
++                          <div
++                            className="daily-track-ghost"
++                            style={{
++                              left: `${Math.min(monthStat.pct, 100).toFixed(2)}%`,
++                              width: `${Math.min(
++                                Math.max(monthStat.fPct - monthStat.pct, 0),
++                                100 - Math.min(monthStat.pct, 100),
++                              ).toFixed(2)}%`,
++                            }}
++                          />
++                          <div
++                            className="daily-track-mark"
++                            style={{
++                              left: `${((monthStat.elapsed / monthStat.monthDays) * 100).toFixed(2)}%`,
++                            }}
++                          />
++                        </div>
++                        <div className="daily-plan-foot">
++                          <span>
++                            已用 <b>{gb(monthStat.used)} GB</b>
++                          </span>
++                          <span>
++                            日均 <b>{gb(monthStat.dailyAvg)} GB</b>
++                          </span>
++                          <span>
++                            月底预计 <b>{fmtGB(monthStat.forecast)} GB</b>
++                          </span>
++                          <span>
++                            剩 <b>{monthStat.remainDays}</b> 天 · 还能用{' '}
++                            <b>{fmtGB(Math.max(0, PLAN_BYTES - monthStat.used))} GB</b>
++                          </span>
++                        </div>
++                      </Card>
++                    )}
++
++                    <div className="daily-cards">
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">今日 · {today?.key ?? '—'}</span>
++                        <span className="daily-v">
++                          {gb(today?.total ?? 0)}
++                          <em>GB</em>
++                        </span>
++                        <span className={`daily-d ${deltaPct >= 0 ? 'worse' : 'better'}`}>
++                          <b>
++                            {deltaPct >= 0 ? '↑' : '↓'} {Math.abs(deltaPct).toFixed(0)}%
++                          </b>{' '}
++                          较前一日
++                        </span>
++                      </Card>
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">近 7 天</span>
++                        <span className="daily-v">
++                          {gb(last7)}
++                          <em>GB</em>
++                        </span>
++                        <span className="daily-d">日均 {gb(last7 / 7)} GB</span>
++                      </Card>
++                      <Card size="small" className="daily-card">
++                        <span className="daily-k">全部（{dayBuckets.length} 天）</span>
++                        <span className="daily-v">
++                          {gb(allDays)}
++                          <em>GB</em>
++                        </span>
++                        <span className="daily-d">
++                          日均 {gb(allDays / Math.max(1, dayBuckets.length))} GB
++                        </span>
++                      </Card>
++                    </div>
++
++                    <Card size="small" className="daily-chart-card">
++                      <svg className="daily-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMidYMid meet">
++                        <text className="daily-axl" x={L - 10} y={T - 19} textAnchor="end" style={{ fontSize: 10 }}>
++                          GB
++                        </text>
++                        {Array.from({ length: 6 }, (_, i) => {
++                          const val = yStep * i;
++                          const yy = T + ih - (val / yMax) * ih;
++                          return (
++                            <g key={`grid-${i}`}>
++                              <line className="daily-grid" x1={L} y1={yy} x2={W - R} y2={yy} />
++                              <text className="daily-axl" x={L - 10} y={yy + 3.5} textAnchor="end">
++                                {Number(val.toFixed(2))}
++                              </text>
++                            </g>
++                          );
++                        })}
++                        {DAILY_QUOTA_GB > 0 && (
++                          <g>
++                            <line
++                              className="daily-quota-line"
++                              x1={L}
++                              y1={yOf(quotaBytes)}
++                              x2={W - R}
++                              y2={yOf(quotaBytes)}
++                            />
++                            <text
++                              className="daily-quota-label"
++                              x={W - R}
++                              y={yOf(quotaBytes) - 5}
++                              textAnchor="end"
++                            >
++                              配额 {DAILY_QUOTA_GB} GB/人
++                            </text>
++                          </g>
++                        )}
++
++                        {buckets.map((b, i) => {
++                          const cx = L + step * i + step / 2;
++                          let acc = 0;
++                          const visibleTotal = visible.reduce((s, e) => s + (b.parts[e]?.total ?? 0), 0);
++                          const over = visibleTotal > quotaBytes;
++                          return (
++                            <g key={b.key}>
++                              {visible.map((email, ci) => {
++                                const v = b.parts[email]?.total ?? 0;
++                                if (v <= 0) return null;
++                                const y0 = yOf(acc);
++                                const y1 = yOf(acc + v);
++                                const h = Math.max(1.5, y0 - y1);
++                                const isTop = ci === visible.length - 1;
++                                const r = isTop ? Math.min(4, h / 2, bw / 2) : 0;
++                                const dim = focus !== null && focus !== email;
++                                acc += v;
++                                return (
++                                  <path
++                                    key={`${b.key}-${email}`}
++                                    className={`daily-bar${dim ? ' is-dim' : ''}${
++                                      focus === email ? ' is-focus' : ''
++                                    }`}
++                                    fill={colorOf(email)}
++                                    stroke="rgba(0,0,0,.45)"
++                                    strokeWidth={1}
++                                    d={`M${(cx - bw / 2).toFixed(1)},${y0.toFixed(1)}
++                                       v${(-h + r).toFixed(1)} q0,${-r} ${r},${-r}
++                                       h${(bw - 2 * r).toFixed(1)} q${r},0 ${r},${r}
++                                       v${(h - r).toFixed(1)} z`}
++                                    onMouseEnter={() => setFocus(email)}
++                                    onMouseLeave={() => setFocus(null)}
++                                  >
++                                    <title>
++                                      {`${b.key} · ${email}\n合计 ${gb(v)} GB`}
++                                    </title>
++                                  </path>
++                                );
++                              })}
++                              {visibleTotal > 0 && (
++                                <text
++                                  className={`daily-val${over ? ' is-over' : ''}`}
++                                  x={cx}
++                                  y={yOf(visibleTotal) - 7}
++                                  textAnchor="middle"
++                                >
++                                  {gb(visibleTotal)}
++                                </text>
++                              )}
++                              <text className="daily-axl" x={cx} y={H - 13} textAnchor="middle">
++                                {b.label}
++                              </text>
++                            </g>
++                          );
++                        })}
++                      </svg>
++                    </Card>
++
++                    {hourlyProfile && (
++                      <Card size="small" className="daily-hour-card">
++                        <div className="daily-hour-head">
++                          <span>时段分布</span>
++                          <span className="daily-hour-sub">
++                            近 {hourlyProfile.dayCount} 天 · 每天该时段的平均用量，峰值在{' '}
++                            {hourlyProfile.peak.hour}:00（{gb(hourlyProfile.peak.avg)} GB）
++                          </span>
++                        </div>
++                        <div className="daily-hour-bars">
++                          {hourlyProfile.slots.map((s) => {
++                            const ratio = s.avg / hourlyProfile.maxAvg;
++                            const isPeak = s.hour === hourlyProfile.peak.hour;
++                            return (
++                              <div
++                                key={`h-${s.hour}`}
++                                className="daily-hour-col"
++                                title={`${s.hour}:00 · ${gb(s.avg)} GB`}
++                              >
++                                <div
++                                  className={`daily-hour-bar${isPeak ? ' peak' : ''}`}
++                                  style={{ height: `${Math.max(2, ratio * 100)}%` }}
++                                />
++                                <span className="daily-hour-x">{s.hour % 3 === 0 ? s.hour : ''}</span>
++                              </div>
++                            );
++                          })}
++                        </div>
++                      </Card>
++                    )}
++
++                    <Card size="small" className="daily-cal-card">
++                      <div className="daily-cal-head">
++                        <span>{calendar.title}</span>
++                        <div className="daily-cal-legend">
++                          少
++                          <i className="daily-cal-sw0" />
++                          <i style={{ background: 'rgba(236,72,153,.25)' }} />
++                          <i style={{ background: 'rgba(236,72,153,.5)' }} />
++                          <i style={{ background: 'rgba(236,72,153,.75)' }} />
++                          <i style={{ background: '#ec4899' }} />
++                          多
++                        </div>
++                      </div>
++                      <div className="daily-cal">
++                        {WEEKDAYS.map((w) => (
++                          <div key={`wd-${w}`} className="daily-cal-h">
++                            {w}
++                          </div>
++                        ))}
++                        {calendar.cells.map((cell, idx) => {
++                          if (!cell) return <div key={`blank-${idx}`} />;
++                          if (!cell.v) {
++                            return (
++                              <div key={`d-${cell.d}`} className="daily-hcell">
++                                <div className="daily-hcell-d">{cell.d}</div>
++                              </div>
++                            );
++                          }
++                          const ratio = calendar.maxV > 0 ? cell.v / calendar.maxV : 0;
++                          const alpha =
++                            ratio >= 0.75 ? 1 : ratio >= 0.5 ? 0.75 : ratio >= 0.25 ? 0.5 : 0.25;
++                          const isPeak = cell.v === calendar.maxV;
++                          return (
++                            <div
++                              key={`d-${cell.d}`}
++                              className={`daily-hcell on${isPeak ? ' peak' : ''}`}
++                              style={{ background: `rgba(236,72,153,${alpha})` }}
++                              title={`${cell.d} 日 ${gb(cell.v)} GB`}
++                            >
++                              <div className="daily-hcell-d">{cell.d}</div>
++                              <span className="daily-hcell-v">{gb(cell.v)}</span>
++                            </div>
++                          );
++                        })}
++                      </div>
++                    </Card>
++
++                    {health && (
++                      <Card size="small" className="daily-health-card">
++                        <div className="daily-health-head">服务器健康</div>
++                        <div className="daily-health-grid">
++                          <div className="daily-health-item">
++                            <span className="daily-hk">磁盘</span>
++                            <span className="daily-hv">
++                              {fmtGB(health.diskTotal - health.diskFree)} /{' '}
++                              {fmtGB(health.diskTotal)} GB
++                            </span>
++                            <span
++                              className={`daily-hd ${
++                                health.diskTotal > 0 &&
++                                (health.diskTotal - health.diskFree) / health.diskTotal > 0.9
++                                  ? 'bad'
++                                  : health.diskTotal > 0 &&
++                                      (health.diskTotal - health.diskFree) / health.diskTotal > 0.8
++                                    ? 'warn'
++                                    : ''
++                              }`}
++                            >
++                              {health.diskTotal > 0
++                                ? (((health.diskTotal - health.diskFree) / health.diskTotal) * 100).toFixed(0)
++                                : 0}
++                              %
++                            </span>
++                          </div>
++                          <div className="daily-health-item">
++                            <span className="daily-hk">内存</span>
++                            <span className="daily-hv">
++                              {fmtGB(health.memTotal - health.memAvail)} /{' '}
++                              {fmtGB(health.memTotal)} GB
++                            </span>
++                            <span className="daily-hd">可用 {fmtGB(health.memAvail)} GB</span>
++                          </div>
++                          <div className="daily-health-item">
++                            <span className="daily-hk">负载</span>
++                            <span className="daily-hv">{health.load1.toFixed(2)}</span>
++                            <span className="daily-hd">
++                              5m {health.load5.toFixed(2)} · 15m {health.load15.toFixed(2)}
++                            </span>
++                          </div>
++                          <div className="daily-health-item">
++                            <span className="daily-hk">证书</span>
++                            <span className="daily-hv">{urgentCert ? `${urgentCert.daysLeft} 天` : '未找到'}</span>
++                            <span
++                              className={`daily-hd ${
++                                urgentCert && urgentCert.daysLeft < 14
++                                  ? 'bad'
++                                  : urgentCert && urgentCert.daysLeft < 30
++                                    ? 'warn'
++                                    : ''
++                              }`}
++                            >
++                              {urgentCert ? urgentCert.domain : '—'}
++                            </span>
++                          </div>
++                        </div>
++                      </Card>
++                    )}
++
++                    <div className="daily-legend">
++                      {emails.map((email) => (
++                        <div
++                          key={email}
++                          className={`daily-lg${hidden.includes(email) ? ' off' : ''}`}
++                          onClick={() =>
++                            setHidden((prev) =>
++                              prev.includes(email) ? prev.filter((x) => x !== email) : [...prev, email],
++                            )
++                          }
++                          onMouseEnter={() => {
++                            if (!hidden.includes(email)) setFocus(email);
++                          }}
++                          onMouseLeave={() => setFocus(null)}
++                        >
++                          <i style={{ background: colorOf(email) }} />
++                          <span>{email}</span>
++                          <b>{gb(totalsByClient[email] ?? 0)} GB</b>
++                          <span className="daily-pct">
++                            {(((totalsByClient[email] ?? 0) / sumAll) * 100).toFixed(0)}%
++                          </span>
++                        </div>
++                      ))}
++                    </div>
++                  </>
++                )}
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++    </ConfigProvider>
++  );
++}
+diff --git a/frontend/src/pages/index/IndexPage.tsx b/frontend/src/pages/index/IndexPage.tsx
+index 98760a2e..fd78e8a1 100644
+--- a/frontend/src/pages/index/IndexPage.tsx
++++ b/frontend/src/pages/index/IndexPage.tsx
+@@ -22,7 +22,6 @@ import { useStatusQuery } from '@/api/queries/useStatusQuery';
+ import { useMediaQuery } from '@/hooks/useMediaQuery';
+ import AppSidebar from '@/layouts/AppSidebar';
+ import { LazyMount } from '@/components/utility';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { setMessageInstance } from '@/utils/messageBus';
+ import OverviewActionBar from './OverviewActionBar';
+ import VitalTile from './VitalTile';
+@@ -247,8 +246,6 @@ export default function IndexPage() {
+                     onOpenVersionSwitch={() => setVersionOpen(true)}
+                   />
+ 
+-                  <SponsorSlot slot="dashboard" />
+-
+                   {health && (
+                     <div className="ov-health" style={{ color: health.color }}>
+                       <span className="ov-health-mark" />
+diff --git a/frontend/src/pages/login/LoginPage.tsx b/frontend/src/pages/login/LoginPage.tsx
+index 5a1c3762..97562131 100644
+--- a/frontend/src/pages/login/LoginPage.tsx
++++ b/frontend/src/pages/login/LoginPage.tsx
+@@ -27,7 +27,6 @@ import { FormProvider, useForm } from 'react-hook-form';
+ import { HttpUtil, LanguageManager } from '@/utils';
+ import { FormField, rhfZodValidate } from '@/components/form/rhf';
+ import { setMessageInstance } from '@/utils/messageBus';
+-import SponsorSlot from '@/components/sponsor/SponsorSlot';
+ import { pauseAnimationsUntilLeave, themeModeKey, useTheme } from '@/hooks/useTheme';
+ import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
+ import './LoginPage.css';
+@@ -238,7 +237,6 @@ export default function LoginPage() {
+                     </Form.Item>
+                   </Form>
+                 </FormProvider>
+-                <SponsorSlot slot="login" variant="compact" className="login-sponsor" />
+               </div>
+             )}
+           </div>
+diff --git a/frontend/src/pages/network/NetworkPage.css b/frontend/src/pages/network/NetworkPage.css
+new file mode 100644
+index 00000000..57b9fbf6
+--- /dev/null
++++ b/frontend/src/pages/network/NetworkPage.css
+@@ -0,0 +1,388 @@
++/* 网络监控页 —— 优选 IP 记录 + Reality 双栈心跳 */
++
++.net-page .net-inner {
++  max-width: 1180px;
++  margin: 0 auto;
++  padding: 18px 20px 40px;
++}
++
++.net-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 14px;
++}
++
++.net-title {
++  margin-bottom: 2px !important;
++}
++
++.net-section-title {
++  font-size: 13.5px;
++  font-weight: 650;
++  margin: 18px 2px 10px;
++  display: flex;
++  align-items: baseline;
++  gap: 10px;
++  flex-wrap: wrap;
++}
++
++.net-section-sub {
++  font-size: 11.5px;
++  font-weight: 400;
++  opacity: 0.55;
++}
++
++.net-optip-grid,
++.net-reality-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
++  gap: 12px;
++}
++
++.net-card :where(.ant-card-body) {
++  padding: 13px 15px 12px;
++}
++
++.net-card-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px;
++  margin-bottom: 8px;
++}
++
++.net-card-title {
++  font-size: 14px;
++  font-weight: 650;
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.net-card-sub {
++  font-size: 11.5px;
++  opacity: 0.6;
++  white-space: nowrap;
++}
++
++.net-role-tag {
++  margin-inline-end: 0;
++  font-size: 10.5px;
++  line-height: 16px;
++}
++
++.net-reality-card {
++  border-left: 3px solid #22c55e;
++}
++
++.net-reality-card.is-bad {
++  border-left-color: #ef4444;
++}
++
++.net-stats {
++  display: grid;
++  grid-template-columns: repeat(4, 1fr);
++  gap: 8px;
++  margin: 4px 0 10px;
++}
++
++.net-stats > div {
++  display: flex;
++  flex-direction: column;
++  gap: 1px;
++  min-width: 0;
++}
++
++.net-k {
++  font-size: 11px;
++  opacity: 0.6;
++}
++
++.net-v {
++  font-size: 18px;
++  font-weight: 700;
++  line-height: 1.25;
++  font-variant-numeric: tabular-nums;
++  white-space: nowrap;
++}
++
++.net-v em {
++  font-style: normal;
++  font-size: 11px;
++  font-weight: 400;
++  opacity: 0.55;
++  margin-left: 2px;
++}
++
++.net-v.ok {
++  color: #22c55e;
++}
++
++.net-v.bad {
++  color: #ef4444;
++}
++
++.net-v-sm {
++  font-size: 12.5px;
++  font-weight: 500;
++  padding-top: 4px;
++}
++
++.net-sub {
++  font-size: 11.5px;
++  opacity: 0.6;
++  margin: 10px 0 6px;
++}
++
++.net-mono {
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++  font-size: 12px;
++}
++
++.net-num {
++  font-variant-numeric: tabular-nums;
++}
++
++.net-num.ok {
++  color: #22c55e;
++  font-weight: 600;
++}
++
++.net-bars {
++  display: block;
++  width: 100%;
++  height: 64px;
++  margin: 4px 0 2px;
++}
++
++.net-bar {
++  fill: #38bdf8;
++  opacity: 0.85;
++}
++
++.net-bar:hover {
++  opacity: 1;
++}
++
++.net-hb {
++  display: flex;
++  align-items: flex-end;
++  gap: 1px;
++  height: 56px;
++  margin: 4px 0 2px;
++  overflow: hidden;
++}
++
++.net-hb-bar {
++  display: block;
++  flex: 0 0 3px;
++  width: 3px;
++  border-radius: 1px 1px 0 0;
++}
++
++.net-hb-bar.net-hb-ok {
++  background: #38bdf8;
++}
++
++.net-hb-bar.net-hb-bad {
++  background: #ef4444;
++}
++
++.net-hb-ok {
++  fill: #38bdf8;
++}
++
++.net-hb-bad {
++  fill: #ef4444;
++}
++
++.net-hb-empty {
++  font-size: 12px;
++  opacity: 0.55;
++  padding: 10px 0;
++}
++
++.net-err {
++  font-size: 12px;
++  color: #ef4444;
++  margin: 2px 0 6px;
++  word-break: break-all;
++}
++
++.net-rt-meta {
++  display: flex;
++  gap: 12px;
++  flex-wrap: wrap;
++  font-size: 11.5px;
++  opacity: 0.65;
++  margin-bottom: 8px;
++}
++
++.net-foot {
++  font-size: 11px;
++  opacity: 0.5;
++  margin-top: 8px;
++}
++
++.net-page.is-ultra .net-card {
++  background: transparent;
++}
++
++.net-probe-btn {
++  margin-left: auto;
++}
++
++/* ---- 服务巡检 / 快捷运维 / 安全告警 ---- */
++.net-ops-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
++  gap: 12px;
++}
++
++.net-svcs {
++  display: flex;
++  gap: 8px;
++  flex-wrap: wrap;
++  margin-bottom: 10px;
++}
++
++.net-svc {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  font-size: 12.5px;
++  font-weight: 600;
++  padding: 3px 8px;
++  border-radius: 6px;
++  background: rgba(148, 163, 184, 0.12);
++}
++
++.net-svc em {
++  font-style: normal;
++  font-size: 11px;
++  font-weight: 400;
++  opacity: 0.7;
++}
++
++.net-svc.ok {
++  color: #22c55e;
++}
++
++.net-svc.bad {
++  color: #ef4444;
++}
++
++.net-tunnel {
++  margin-bottom: 10px;
++}
++
++.net-tunnel-line {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  flex-wrap: wrap;
++}
++
++.net-svc-tag {
++  font-size: 11px;
++  padding: 1px 6px;
++  border-radius: 4px;
++}
++
++.net-svc-tag.ok {
++  color: #22c55e;
++  background: rgba(34, 197, 94, 0.12);
++}
++
++.net-svc-tag.bad {
++  color: #ef4444;
++  background: rgba(239, 68, 68, 0.12);
++}
++
++.net-tunnel-hosts {
++  display: flex;
++  gap: 6px;
++  flex-wrap: wrap;
++  margin-top: 4px;
++  font-size: 11.5px;
++  opacity: 0.75;
++}
++
++.net-host {
++  background: rgba(148, 163, 184, 0.1);
++  padding: 1px 6px;
++  border-radius: 4px;
++}
++
++.net-ports {
++  display: flex;
++  gap: 6px;
++  flex-wrap: wrap;
++}
++
++.net-port {
++  font-size: 11.5px;
++  padding: 2px 7px;
++  border-radius: 4px;
++  background: rgba(148, 163, 184, 0.1);
++}
++
++.net-port.ok {
++  color: #22c55e;
++}
++
++.net-port.bad {
++  color: #ef4444;
++}
++
++.net-actions {
++  display: flex;
++  gap: 8px;
++  flex-wrap: wrap;
++  margin-bottom: 8px;
++}
++
++.net-log-tabs {
++  display: flex;
++  gap: 2px;
++  flex-wrap: wrap;
++  margin-bottom: 4px;
++}
++
++.net-pre {
++  margin: 6px 0 0;
++  max-height: 220px;
++  overflow: auto;
++  padding: 8px 10px;
++  border-radius: 6px;
++  background: rgba(15, 23, 42, 0.55);
++  color: #cbd5e1;
++  font-size: 11px;
++  line-height: 1.5;
++  white-space: pre-wrap;
++  word-break: break-all;
++}
++
++.net-page.is-dark .net-pre,
++.net-page.is-ultra .net-pre {
++  background: rgba(2, 6, 23, 0.6);
++}
++
++.net-sec-list {
++  margin-top: 6px;
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++  font-size: 11px;
++  opacity: 0.85;
++}
++
++.net-sec-bad {
++  color: #ef4444;
++}
+diff --git a/frontend/src/pages/network/NetworkPage.tsx b/frontend/src/pages/network/NetworkPage.tsx
+new file mode 100644
+index 00000000..ab4db415
+--- /dev/null
++++ b/frontend/src/pages/network/NetworkPage.tsx
+@@ -0,0 +1,694 @@
++import { useEffect, useRef, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Button, Card, ConfigProvider, Empty, Layout, Spin, Table, Tag, Typography } from 'antd';
++import type { ColumnsType } from 'antd/es/table';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './NetworkPage.css';
++
++interface OptipEntry {
++  ip: string;
++  delay: number;
++  speed: number;
++  loss: number;
++  colo: string;
++}
++
++interface OptipBatch {
++  time: string;
++  timeUnix: number;
++  count: number;
++  minDelay: number;
++  avgDelay: number;
++  maxSpeed: number;
++}
++
++interface OptipFamily {
++  source: string;
++  rows: number;
++  batches: OptipBatch[];
++  latest: OptipBatch | null;
++  top: OptipEntry[];
++}
++
++interface OptipPayload {
++  available: boolean;
++  dir: string;
++  v4: OptipFamily | null;
++  v6: OptipFamily | null;
++  error?: string;
++  generatedAt: number;
++}
++
++interface RealitySample {
++  t: number;
++  ok: boolean;
++  ms: number;
++}
++
++interface RealityTarget {
++  key: string;
++  name: string;
++  role: string;
++  family: string;
++  host: string;
++  port: number;
++  sni: string;
++  ip?: string;
++  ok: boolean;
++  ms: number;
++  checkedAt: number;
++  error?: string;
++  successRate: number;
++  avgMs: number;
++  history: RealitySample[];
++}
++
++interface RealityPayload {
++  targets: RealityTarget[];
++  intervalSec: number;
++  generatedAt: number;
++}
++
++interface OpsService {
++  key: string;
++  name: string;
++  active: boolean;
++}
++
++interface OpsPort {
++  label: string;
++  ok: boolean;
++}
++
++interface OpsTunnel {
++  id: string;
++  hostnames: string[];
++  active: boolean;
++}
++
++interface OpsSecurity {
++  sshFailures24h: number;
++  panelFails24h: number;
++  panelOks24h: number;
++  recentSsh: string[];
++  recentPanelFails: string[];
++}
++
++interface OpsOverview {
++  services: OpsService[];
++  tunnel?: OpsTunnel;
++  ports: OpsPort[];
++  security: OpsSecurity;
++  generatedAt: number;
++}
++
++const pad = (n: number) => String(n).padStart(2, '0');
++
++const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
++
++/** 浏览器 fetch 在代理/隧道重启瞬间会抛 TypeError: Failed to fetch —— 不是操作失败。 */
++const isNetworkError = (s?: string) => !!s && /failed to fetch|networkerror|load failed|network error/i.test(s);
++
++function fmtClock(unix: number): string {
++  if (!unix) return '—';
++  const d = new Date(unix * 1000);
++  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
++}
++
++/** 最近 14 批最低延迟的迷你柱图 */
++function BatchBars({ batches }: { batches: OptipBatch[] }) {
++  const W = 600;
++  const H = 64;
++  const GAP = 4;
++  const max = Math.max(...batches.map((b) => b.minDelay), 1);
++  const bw = (W - GAP * (batches.length - 1)) / Math.max(1, batches.length);
++  return (
++    <svg className="net-bars" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="batches">
++      {batches.map((b, i) => {
++        const bh = Math.max(2, (b.minDelay / max) * (H - 10));
++        return (
++          <rect key={b.time} x={i * (bw + GAP)} y={H - bh} width={bw} height={bh} rx={2} className="net-bar">
++            <title>{`${b.time} · 最低 ${b.minDelay} ms · ${b.count} 个 IP`}</title>
++          </rect>
++        );
++      })}
++    </svg>
++  );
++}
++
++/** 心跳历史：每根细柱是一次探测，红色=失败。柱宽固定 3px，按卡片宽度取最近 N 根（上限 360）。 */
++const HB_BAR_W = 3;
++const HB_GAP = 1;
++const HB_HEIGHT = 56;
++const HB_MAX_BARS = 360;
++
++function HeartbeatBars({ samples }: { samples: RealitySample[] }) {
++  const ref = useRef<HTMLDivElement>(null);
++  const [width, setWidth] = useState(0);
++  useEffect(() => {
++    const el = ref.current;
++    if (!el) return;
++    const update = () => setWidth(Math.floor(el.clientWidth));
++    update();
++    const ro = new ResizeObserver(update);
++    ro.observe(el);
++    return () => ro.disconnect();
++  }, []);
++  if (!samples.length) return <div className="net-hb-empty">等待第一次探测…</div>;
++  const capacity = width > 0 ? Math.max(1, Math.floor((width + HB_GAP) / (HB_BAR_W + HB_GAP))) : 60;
++  const shown = samples.slice(-Math.min(HB_MAX_BARS, capacity));
++  const max = Math.max(...shown.map((s) => (s.ok ? s.ms : 0)), 1);
++  return (
++    <div className="net-hb" ref={ref} role="img" aria-label="heartbeat">
++      {shown.map((s) => {
++        const ok = s.ok;
++        const bh = ok ? Math.max(2, Math.round((s.ms / max) * (HB_HEIGHT - 8))) : HB_HEIGHT;
++        return (
++          <span
++            key={s.t}
++            className={ok ? 'net-hb-bar net-hb-ok' : 'net-hb-bar net-hb-bad'}
++            style={{ height: bh }}
++            title={`${fmtClock(s.t)} · ${ok ? `${s.ms} ms` : '失败'}`}
++          />
++        );
++      })}
++    </div>
++  );
++}
++
++function OptipTable({ rows }: { rows: OptipEntry[] }) {
++  const columns: ColumnsType<OptipEntry> = [
++    { title: '#', key: 'idx', width: 40, render: (_: unknown, __: OptipEntry, i: number) => i + 1 },
++    {
++      title: 'IP',
++      dataIndex: 'ip',
++      key: 'ip',
++      render: (v: string) => <span className="net-mono">{v}</span>,
++    },
++    {
++      title: '延迟',
++      dataIndex: 'delay',
++      key: 'delay',
++      width: 90,
++      render: (v: number) => <span className="net-num ok">{v.toFixed(1)} ms</span>,
++    },
++    {
++      title: '速度',
++      dataIndex: 'speed',
++      key: 'speed',
++      width: 110,
++      render: (v: number) => <span className="net-num">{v.toFixed(2)} MB/s</span>,
++    },
++    {
++      title: '丢包',
++      dataIndex: 'loss',
++      key: 'loss',
++      width: 70,
++      render: (v: number) => <span className="net-num">{v.toFixed(0)}%</span>,
++    },
++    {
++      title: '地区',
++      dataIndex: 'colo',
++      key: 'colo',
++      width: 90,
++      render: (v: string) => v || '—',
++    },
++  ];
++  return (
++    <Table<OptipEntry>
++      rowKey="ip"
++      size="small"
++      pagination={false}
++      columns={columns}
++      dataSource={rows}
++      scroll={{ x: 560 }}
++    />
++  );
++}
++
++function FamilyCard({ title, fam }: { title: string; fam: OptipFamily | null }) {
++  if (!fam || fam.rows === 0) {
++    return (
++      <Card size="small" className="net-card">
++        <div className="net-card-head">
++          <span className="net-card-title">{title}</span>
++        </div>
++        <Empty description={`暂无 ${title} 测速记录`} />
++      </Card>
++    );
++  }
++  const latest = fam.latest;
++  return (
++    <Card size="small" className="net-card">
++      <div className="net-card-head">
++        <span className="net-card-title">{title}</span>
++        <span className="net-card-sub">最近测速 {latest?.time ?? '—'}</span>
++      </div>
++      <div className="net-stats">
++        <div>
++          <span className="net-k">最新一批 IP</span>
++          <span className="net-v">{latest?.count ?? 0}</span>
++        </div>
++        <div>
++          <span className="net-k">最低延迟</span>
++          <span className="net-v ok">
++            {latest ? latest.minDelay.toFixed(1) : '—'}
++            <em>ms</em>
++          </span>
++        </div>
++        <div>
++          <span className="net-k">平均延迟</span>
++          <span className="net-v">
++            {latest ? latest.avgDelay.toFixed(1) : '—'}
++            <em>ms</em>
++          </span>
++        </div>
++        <div>
++          <span className="net-k">最高速度</span>
++          <span className="net-v">
++            {latest ? latest.maxSpeed.toFixed(2) : '—'}
++            <em>MB/s</em>
++          </span>
++        </div>
++      </div>
++      <div className="net-sub">Top 10 · 按延迟（最新一批）</div>
++      <OptipTable rows={fam.top} />
++      {fam.batches.length > 1 && (
++        <>
++          <div className="net-sub">最近 {fam.batches.length} 批 · 最低延迟</div>
++          <BatchBars batches={fam.batches} />
++        </>
++      )}
++      <div className="net-foot">共 {fam.rows} 条记录 · 来源 {fam.source}</div>
++    </Card>
++  );
++}
++
++function RealityCard({ tg }: { tg: RealityTarget }) {
++  return (
++    <Card size="small" className={`net-card net-reality-card ${tg.ok ? 'is-ok' : 'is-bad'}`}>
++      <div className="net-card-head">
++        <span className="net-card-title">
++          {tg.name} <Tag className="net-role-tag">{tg.role}</Tag>
++        </span>
++        <Tag color={tg.ok ? 'green' : 'red'}>{tg.ok ? '正常' : '失败'}</Tag>
++      </div>
++      <div className="net-rt-meta">
++        <span className="net-mono">
++          {tg.ip || '—'}:{tg.port}
++        </span>
++        <span>SNI {tg.sni}</span>
++      </div>
++      <div className="net-stats">
++        <div>
++          <span className="net-k">当前延迟</span>
++          <span className={`net-v ${tg.ok ? 'ok' : 'bad'}`}>
++            {tg.ok ? tg.ms.toFixed(1) : '—'}
++            <em>ms</em>
++          </span>
++        </div>
++        <div>
++          <span className="net-k">24h 成功率</span>
++          <span className="net-v">
++            {tg.history.length ? tg.successRate.toFixed(1) : '—'}
++            <em>%</em>
++          </span>
++        </div>
++        <div>
++          <span className="net-k">平均延迟</span>
++          <span className="net-v">
++            {tg.avgMs ? tg.avgMs.toFixed(1) : '—'}
++            <em>ms</em>
++          </span>
++        </div>
++        <div>
++          <span className="net-k">最近探测</span>
++          <span className="net-v net-v-sm">{fmtClock(tg.checkedAt)}</span>
++        </div>
++      </div>
++      {!tg.ok && tg.error && <div className="net-err">{tg.error}</div>}
++      <HeartbeatBars samples={tg.history} />
++      <div className="net-foot">
++        最近 {Math.min(HB_MAX_BARS, tg.history.length)} 次探测（柱宽固定 · 上限 {HB_MAX_BARS} 根）· 柱高=延迟 · 红色=失败
++      </div>
++    </Card>
++  );
++}
++
++export default function NetworkPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [optip, setOptip] = useState<OptipPayload | null>(null);
++  const [reality, setReality] = useState<RealityPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [probing, setProbing] = useState(false);
++  const [ops, setOps] = useState<OpsOverview | null>(null);
++  const [logs, setLogs] = useState<{ name: string; text: string } | null>(null);
++  const [logLoading, setLogLoading] = useState(false);
++  const [acting, setActing] = useState<string | null>(null);
++  const [actionMsg, setActionMsg] = useState<string | null>(null);
++
++  const fetchOps = () => {
++    HttpUtil.get<OpsOverview>('/panel/api/ops/overview', undefined, { silent: true })
++      .then((msg) => {
++        if (msg?.success && msg.obj) setOps(msg.obj);
++      })
++      .catch(() => undefined);
++  };
++
++  const serviceRecovered = async (need: 'xray' | 'nginx' | 'cloudflared'): Promise<boolean> => {
++    const msg = await HttpUtil.get<OpsOverview>('/panel/api/ops/overview', undefined, { silent: true });
++    if (!msg?.success || !msg.obj) return false;
++    if (need === 'cloudflared') {
++      return !!msg.obj.services?.find((s) => s.key === 'cloudflared')?.active;
++    }
++    if (need === 'xray') {
++      return !!msg.obj.ports?.find((p) => p.label.includes('10443'))?.ok;
++    }
++    return !!msg.obj.ports?.find((p) => p.label.includes('443'))?.ok;
++  };
++
++  const doAction = async (action: string) => {
++    if (acting) return;
++    setActing(action);
++    setActionMsg(null);
++    const label =
++      action === 'restart-xray' ? 'Xray 重启' : action === 'reload-nginx' ? 'Nginx 重载' : 'Cloudflared 重启';
++    const need: 'xray' | 'nginx' | 'cloudflared' =
++      action === 'restart-xray' ? 'xray' : action === 'reload-nginx' ? 'nginx' : 'cloudflared';
++    try {
++      if (action === 'restart-xray') {
++        const msg = await HttpUtil.post('/panel/api/server/restartXrayService', undefined, { silent: true });
++        if (msg?.success) {
++          setActionMsg(`${label}成功`);
++        } else if (isNetworkError(msg?.msg)) {
++          setActionMsg(`${label}指令已发出 · 代理链路短暂中断，正在等待恢复…`);
++        } else {
++          setActionMsg(`${label}失败${msg?.msg ? '：' + msg.msg : ''}`);
++          return;
++        }
++      } else {
++        const msg = await HttpUtil.post<{ output?: string }>('/panel/api/ops/action', { action }, { silent: true });
++        const out = (msg?.obj as { output?: string } | undefined)?.output;
++        if (msg?.success) {
++          setActionMsg(
++            action === 'restart-cloudflared'
++              ? `${label}指令已下发（优雅退出约需 30 秒）· 正在等待恢复…`
++              : `${label}成功${out ? '\n' + out : ''}`,
++          );
++        } else if (isNetworkError(msg?.msg)) {
++          setActionMsg(`${label}指令已发出 · 链路短暂中断，正在等待恢复…`);
++        } else {
++          setActionMsg(`${label}失败${msg?.msg ? '：' + msg.msg : ''}${out ? '\n' + out : ''}`);
++          return;
++        }
++      }
++      // 轮询等状态恢复；期间请求可能因链路中断失败，继续等
++      const start = Date.now();
++      await sleep(2000);
++      while (Date.now() - start < 90000) {
++        if (await serviceRecovered(need)) {
++          const detail =
++            need === 'cloudflared' ? 'Cloudflared 运行中' : need === 'xray' ? 'Xray 端口 10443 正常' : 'Nginx 已加载';
++          setActionMsg(`${label}完成 · 连接已恢复（${detail}）`);
++          fetchOps();
++          fetchReality();
++          return;
++        }
++        setActionMsg(`${label}处理中 · 等待服务恢复（已等 ${Math.round((Date.now() - start) / 1000)} 秒）`);
++        await sleep(2000);
++      }
++      setActionMsg(`${label}：等待超过 90 秒仍未确认恢复，请刷新页面看服务状态`);
++    } catch {
++      setActionMsg(`${label}请求未完成 · 请刷新页面看服务状态`);
++    } finally {
++      setActing(null);
++    }
++  };
++
++  const showLog = async (name: string) => {
++    setLogLoading(true);
++    try {
++      const msg = await HttpUtil.get<{ name: string; text: string }>(`/panel/api/ops/logs?name=${name}`, undefined, {
++        silent: true,
++      });
++      if (msg?.success && msg.obj) setLogs(msg.obj);
++    } catch {
++      setLogs({ name, text: '读取日志失败' });
++    } finally {
++      setLogLoading(false);
++    }
++  };
++
++  const fetchReality = () => {
++    HttpUtil.get<RealityPayload>('/panel/api/reality/status', undefined, { silent: true })
++      .then((msg) => {
++        if (msg?.success && msg.obj) setReality(msg.obj);
++      })
++      .catch(() => undefined);
++  };
++
++  const handleProbe = async () => {
++    if (probing) return;
++    setProbing(true);
++    try {
++      await HttpUtil.post('/panel/api/reality/probe');
++      // 探测在后台跑，几秒后再拉结果
++      window.setTimeout(fetchReality, 2500);
++      window.setTimeout(fetchReality, 6000);
++    } finally {
++      window.setTimeout(() => setProbing(false), 3500);
++    }
++  };
++
++  useEffect(() => {
++    let alive = true;
++
++    HttpUtil.get<OptipPayload>('/panel/api/optip/status', undefined, { silent: true })
++      .then((msg) => {
++        if (!alive) return;
++        if (msg?.success && msg.obj) {
++          setOptip(msg.obj);
++        } else {
++          setOptip({ available: false, dir: '', v4: null, v6: null, generatedAt: 0 });
++        }
++      })
++      .catch(() => {
++        if (alive) setOptip({ available: false, dir: '', v4: null, v6: null, generatedAt: 0 });
++      })
++      .finally(() => {
++        if (alive) setLoading(false);
++      });
++
++    fetchReality();
++    fetchOps();
++    const timer = window.setInterval(() => {
++      fetchReality();
++      fetchOps();
++    }, 30000);
++
++    return () => {
++      alive = false;
++      window.clearInterval(timer);
++    };
++  }, []);
++
++  const pageClass = ['net-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  const targets = reality?.targets ?? [];
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="net-inner">
++              <div className="net-header">
++                <div>
++                  <Typography.Title level={3} className="net-title">
++                    {t('pages.network.title', '网络监控')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    优选 IP 测速记录 · Reality 双栈入口心跳
++                  </Typography.Text>
++                </div>
++              </div>
++
++              <Spin spinning={loading} delay={150}>
++                <div className="net-section-title">
++                  优选 IP
++                  <span className="net-section-sub">
++                    数据来自测速机推送的 ip_history*.csv（{optip?.dir || '/var/lib/x-ui-ch/optip'}）
++                  </span>
++                </div>
++                {optip?.available ? (
++                  <div className="net-optip-grid">
++                    <FamilyCard title="IPv4 优选" fam={optip.v4} />
++                    <FamilyCard title="IPv6 优选" fam={optip.v6} />
++                  </div>
++                ) : (
++                  <Card size="small">
++                    <Empty description={optip?.error || '暂无优选 IP 数据'} />
++                  </Card>
++                )}
++
++                <div className="net-section-title">
++                  Reality 双栈心跳
++                  <span className="net-section-sub">
++                    每 {reality?.intervalSec ?? 60} 秒从服务器自身 TLS 握手 · 主力 IPv4 直连 test2 ·
++                    备用纯 IPv6 aoth
++                  </span>
++                  <Button size="small" className="net-probe-btn" loading={probing} onClick={handleProbe}>
++                    立即测速
++                  </Button>
++                </div>
++                {targets.length ? (
++                  <div className="net-reality-grid">
++                    {targets.map((tg) => (
++                      <RealityCard key={tg.key} tg={tg} />
++                    ))}
++                  </div>
++                ) : (
++                  <Card size="small">
++                    <Empty description="等待第一次探测…" />
++                  </Card>
++                )}
++
++                <div className="net-section-title">
++                  服务巡检
++                  <span className="net-section-sub">systemd 状态 · 本地监听端口 · cloudflared 隧道</span>
++                </div>
++                <div className="net-ops-grid">
++                  <Card size="small" className="net-card">
++                    <div className="net-card-head">
++                      <span className="net-card-title">服务与隧道</span>
++                      <span className="net-card-sub">{ops ? fmtClock(ops.generatedAt) : '—'}</span>
++                    </div>
++                    <div className="net-svcs">
++                      {(ops?.services ?? []).map((sv) => (
++                        <span key={sv.key} className={`net-svc ${sv.active ? 'ok' : 'bad'}`}>
++                          {sv.name}
++                          <em>{sv.active ? '运行中' : '未运行'}</em>
++                        </span>
++                      ))}
++                    </div>
++                    {ops?.tunnel && (
++                      <div className="net-tunnel">
++                        <div className="net-tunnel-line">
++                          <span className="net-k">cloudflared 隧道</span>
++                          <span className="net-mono">{ops.tunnel.id}</span>
++                          <span className={`net-svc-tag ${ops.tunnel.active ? 'ok' : 'bad'}`}>
++                            {ops.tunnel.active ? '在线' : '离线'}
++                          </span>
++                        </div>
++                        <div className="net-tunnel-hosts">
++                          {ops.tunnel.hostnames.map((h) => (
++                            <span key={h} className="net-mono net-host">
++                              {h}
++                            </span>
++                          ))}
++                        </div>
++                      </div>
++                    )}
++                    <div className="net-ports">
++                      {(ops?.ports ?? []).map((p) => (
++                        <span key={p.label} className={`net-port ${p.ok ? 'ok' : 'bad'}`}>
++                          {p.label} {p.ok ? '✓' : '✗'}
++                        </span>
++                      ))}
++                    </div>
++                  </Card>
++
++                  <Card size="small" className="net-card">
++                    <div className="net-card-head">
++                      <span className="net-card-title">快捷运维</span>
++                      <span className="net-card-sub">不重启面板的前提下重载/重启 · Cloudflared 约需 30 秒</span>
++                    </div>
++                    <div className="net-actions">
++                      <Button size="small" loading={acting === 'restart-xray'} onClick={() => doAction('restart-xray')}>
++                        重启 Xray
++                      </Button>
++                      <Button size="small" loading={acting === 'reload-nginx'} onClick={() => doAction('reload-nginx')}>
++                        重载 Nginx
++                      </Button>
++                      <Button
++                        size="small"
++                        loading={acting === 'restart-cloudflared'}
++                        onClick={() => doAction('restart-cloudflared')}
++                      >
++                        重启 Cloudflared
++                      </Button>
++                    </div>
++                    <div className="net-log-tabs">
++                      <Button size="small" type="text" loading={logLoading} onClick={() => showLog('x-ui')}>
++                        x-ui 日志
++                      </Button>
++                      <Button size="small" type="text" loading={logLoading} onClick={() => showLog('nginx')}>
++                        nginx 日志
++                      </Button>
++                      <Button size="small" type="text" loading={logLoading} onClick={() => showLog('cloudflared')}>
++                        cloudflared 日志
++                      </Button>
++                    </div>
++                    {actionMsg && <pre className="net-pre">{actionMsg}</pre>}
++                    {logs && (
++                      <pre className="net-pre" title={logs.name}>
++                        {logs.text || '（空）'}
++                      </pre>
++                    )}
++                  </Card>
++                </div>
++
++                <div className="net-section-title">
++                  安全告警
++                  <span className="net-section-sub">最近 24 小时 · sshd 密码失败 / 面板登录</span>
++                </div>
++                <Card size="small" className="net-card">
++                  <div className="net-stats">
++                    <div>
++                      <span className="net-k">SSH 失败登录</span>
++                      <span className={`net-v ${(ops?.security.sshFailures24h ?? 0) > 20 ? 'bad' : ''}`}>
++                        {ops?.security.sshFailures24h ?? 0}
++                      </span>
++                    </div>
++                    <div>
++                      <span className="net-k">面板登录失败</span>
++                      <span className={`net-v ${(ops?.security.panelFails24h ?? 0) > 5 ? 'bad' : ''}`}>
++                        {ops?.security.panelFails24h ?? 0}
++                      </span>
++                    </div>
++                    <div>
++                      <span className="net-k">面板登录成功</span>
++                      <span className="net-v">{ops?.security.panelOks24h ?? 0}</span>
++                    </div>
++                  </div>
++                  {((ops?.security.recentPanelFails?.length ?? 0) > 0 ||
++                    (ops?.security.recentSsh?.length ?? 0) > 0) && (
++                    <div className="net-sec-list">
++                      {(ops?.security.recentPanelFails ?? []).map((l, i) => (
++                        <div key={`pf-${i}`} className="net-mono net-sec-bad">
++                          {l}
++                        </div>
++                      ))}
++                      {(ops?.security.recentSsh ?? []).map((l, i) => (
++                        <div key={`sf-${i}`} className="net-mono">
++                          {l}
++                        </div>
++                      ))}
++                    </div>
++                  )}
++                </Card>
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++    </ConfigProvider>
++  );
++}
+diff --git a/frontend/src/routes/panelRoutes.tsx b/frontend/src/routes/panelRoutes.tsx
+index e256cd42..f20a2914 100644
+--- a/frontend/src/routes/panelRoutes.tsx
++++ b/frontend/src/routes/panelRoutes.tsx
+@@ -2,17 +2,19 @@ import { lazy } from 'react';
+ import type { ComponentType } from 'react';
+ import {
+   ApiOutlined,
++  AreaChartOutlined,
+   ClusterOutlined,
+-  CrownOutlined,
+   DashboardOutlined,
+   ExportOutlined,
+   GlobalOutlined,
+   ImportOutlined,
++  SafetyCertificateOutlined,
+   SettingOutlined,
+   SwapOutlined,
+   TagsOutlined,
+   TeamOutlined,
+   ToolOutlined,
++  WifiOutlined,
+ } from '@ant-design/icons';
+ 
+ const IndexPage = lazy(() => import('@/pages/index/IndexPage'));
+@@ -24,7 +26,9 @@ const HostsPage = lazy(() => import('@/pages/hosts/HostsPage'));
+ const SettingsPage = lazy(() => import('@/pages/settings/SettingsPage'));
+ const XrayPage = lazy(() => import('@/pages/xray/XrayPage'));
+ const ApiDocsPage = lazy(() => import('@/pages/api-docs/ApiDocsPage'));
+-const SponsorsPage = lazy(() => import('@/pages/sponsors/SponsorsPage'));
++const DailyPage = lazy(() => import('@/pages/daily/DailyPage'));
++const CertsPage = lazy(() => import('@/pages/certs/CertsPage'));
++const NetworkPage = lazy(() => import('@/pages/network/NetworkPage'));
+ 
+ export interface PanelRoute {
+   path: string;
+@@ -39,6 +43,9 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/', titleKey: 'menu.dashboard', icon: DashboardOutlined, component: IndexPage },
+   { path: '/inbounds', titleKey: 'menu.inbounds', icon: ImportOutlined, component: InboundsPage },
+   { path: '/clients', titleKey: 'menu.clients', icon: TeamOutlined, component: ClientsPage },
++  { path: '/daily', titleKey: 'menu.dailyTraffic', icon: AreaChartOutlined, component: DailyPage },
++  { path: '/certs', titleKey: 'menu.certs', icon: SafetyCertificateOutlined, component: CertsPage },
++  { path: '/network', titleKey: 'menu.network', icon: WifiOutlined, component: NetworkPage },
+   { path: '/groups', titleKey: 'menu.groups', icon: TagsOutlined, component: GroupsPage },
+   { path: '/nodes', titleKey: 'menu.nodes', icon: ClusterOutlined, component: NodesPage },
+   { path: '/hosts', titleKey: 'menu.hosts', icon: GlobalOutlined, component: HostsPage },
+@@ -47,7 +54,6 @@ export const PANEL_ROUTES: PanelRoute[] = [
+   { path: '/settings', titleKey: 'menu.settings', icon: SettingOutlined, component: SettingsPage },
+   { path: '/xray', titleKey: 'menu.xray', icon: ToolOutlined, component: XrayPage },
+   { path: '/api-docs', titleKey: 'menu.apiDocs', icon: ApiOutlined, component: ApiDocsPage },
+-  { path: '/sponsors', titleKey: 'menu.sponsors', icon: CrownOutlined, component: SponsorsPage },
+ ];
+ 
+ export const PANEL_ROUTE_PATHS = PANEL_ROUTES.map((route) => route.path);
+diff --git a/internal/config/config.go b/internal/config/config.go
+index b853757d..9f75e1f6 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -104,6 +104,22 @@ func IsDebug() bool {
+ 	return os.Getenv("XUI_DEBUG") == "true"
+ }
+ 
++// DistDir returns an override directory holding a live frontend dist (index.html +
++// assets/) served instead of the embedded copy. XUI_DIST_DIR wins; otherwise
++// /usr/local/x-ui/dist is used when it contains index.html. Empty string means
++// the embedded dist is used. Because pages/assets are read per request, syncing
++// the directory takes effect without restarting the panel.
++func DistDir() string {
++	if d := strings.TrimSpace(os.Getenv("XUI_DIST_DIR")); d != "" {
++		return d
++	}
++	const candidate = "/usr/local/x-ui/dist"
++	if st, err := os.Stat(filepath.Join(candidate, "index.html")); err == nil && !st.IsDir() {
++		return candidate
++	}
++	return ""
++}
++
+ // IsSkipHSTS returns true if skipping HSTS mode is enabled via the XUI_SKIP_HSTS environment variable.
+ func IsSkipHSTS() bool {
+ 	return os.Getenv("XUI_SKIP_HSTS") == "true"
+diff --git a/internal/util/optip/optip.go b/internal/util/optip/optip.go
+new file mode 100644
+index 00000000..3872cd03
+--- /dev/null
++++ b/internal/util/optip/optip.go
+@@ -0,0 +1,232 @@
++// Package optip parses the speedtest ip_history csv files (stdlib only, so it can
++// be unit-tested on any OS without cgo).
++package optip
++
++import (
++	"encoding/csv"
++	"math"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// Entry is one measured IP inside a speedtest batch.
++type Entry struct {
++	IP    string  `json:"ip"`
++	Delay float64 `json:"delay"`
++	Speed float64 `json:"speed"`
++	Loss  float64 `json:"loss"`
++	Colo  string  `json:"colo"`
++}
++
++// Batch is one speedtest run (all rows sharing the same timestamp).
++type Batch struct {
++	Time     string  `json:"time"`
++	TimeUnix int64   `json:"timeUnix"`
++	Count    int     `json:"count"`
++	MinDelay float64 `json:"minDelay"`
++	AvgDelay float64 `json:"avgDelay"`
++	MaxSpeed float64 `json:"maxSpeed"`
++}
++
++// Family groups the batches of one address family.
++type Family struct {
++	Source  string  `json:"source"`
++	Rows    int     `json:"rows"`
++	Batches []Batch `json:"batches"`
++	Latest  *Batch  `json:"latest"`
++	Top     []Entry `json:"top"`
++}
++
++// Payload is what the panel's network page renders for the optip card.
++type Payload struct {
++	Available   bool    `json:"available"`
++	Dir         string  `json:"dir"`
++	V4          *Family `json:"v4"`
++	V6          *Family `json:"v6"`
++	Error       string  `json:"error,omitempty"`
++	GeneratedAt int64   `json:"generatedAt"`
++}
++
++var cst = time.FixedZone("CST", 8*3600)
++
++var timeLayouts = []string{
++	"2006-01-02 15:04:05",
++	"2006-01-02 15:04",
++	"2006/1/2 15:04:05",
++	"2006/1/2 15:04",
++}
++
++func parseTime(s string) time.Time {
++	s = strings.TrimSpace(s)
++	for _, layout := range timeLayouts {
++		if t, err := time.ParseInLocation(layout, s, cst); err == nil {
++			return t
++		}
++	}
++	return time.Time{}
++}
++
++func toFloat(s string) float64 {
++	f, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
++	return f
++}
++
++func round2(v float64) float64 {
++	return math.Round(v*100) / 100
++}
++
++type batchAcc struct {
++	label string
++	ts    time.Time
++	rows  []Entry
++}
++
++// LoadFamily parses one history csv (6 columns with Colo, or 5 without).
++func LoadFamily(path string) *Family {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil
++	}
++	defer f.Close()
++
++	rd := csv.NewReader(f)
++	rd.FieldsPerRecord = -1
++	rd.LazyQuotes = true
++	recs, err := rd.ReadAll()
++	if err != nil {
++		return nil
++	}
++
++	groups := map[string]*batchAcc{}
++	order := make([]string, 0)
++	total := 0
++	for i, rec := range recs {
++		if len(rec) < 5 {
++			continue
++		}
++		if i == 0 && strings.Contains(strings.ToUpper(rec[0]), "IP") {
++			continue
++		}
++		ip := strings.TrimSpace(rec[0])
++		ts := strings.TrimSpace(rec[len(rec)-1])
++		if ip == "" || ts == "" {
++			continue
++		}
++		colo := ""
++		if len(rec) >= 6 {
++			colo = strings.TrimSpace(rec[len(rec)-2])
++		}
++		entry := Entry{
++			IP:    ip,
++			Delay: toFloat(rec[1]),
++			Speed: toFloat(rec[2]),
++			Loss:  toFloat(rec[3]),
++			Colo:  colo,
++		}
++		acc := groups[ts]
++		if acc == nil {
++			acc = &batchAcc{label: ts, ts: parseTime(ts)}
++			groups[ts] = acc
++			order = append(order, ts)
++		}
++		acc.rows = append(acc.rows, entry)
++		total++
++	}
++	if total == 0 {
++		return &Family{Source: filepath.Base(path), Rows: 0, Batches: []Batch{}, Top: []Entry{}}
++	}
++
++	accs := make([]*batchAcc, 0, len(order))
++	for _, label := range order {
++		accs = append(accs, groups[label])
++	}
++	sort.SliceStable(accs, func(i, j int) bool {
++		a, b := accs[i].ts, accs[j].ts
++		if a.IsZero() && b.IsZero() {
++			return accs[i].label < accs[j].label
++		}
++		if a.IsZero() {
++			return false
++		}
++		if b.IsZero() {
++			return true
++		}
++		return a.Before(b)
++	})
++
++	fam := &Family{Source: filepath.Base(path), Rows: total}
++	last := accs[len(accs)-1]
++
++	for _, acc := range accs {
++		b := Batch{Time: acc.label, TimeUnix: acc.ts.Unix(), Count: len(acc.rows)}
++		var sumDelay float64
++		var n int
++		b.MinDelay = math.MaxFloat64
++		for _, r := range acc.rows {
++			if r.Delay > 0 {
++				sumDelay += r.Delay
++				n++
++				if r.Delay < b.MinDelay {
++					b.MinDelay = r.Delay
++				}
++			}
++			if r.Speed > b.MaxSpeed {
++				b.MaxSpeed = r.Speed
++			}
++		}
++		if n == 0 {
++			b.MinDelay = 0
++		} else {
++			b.AvgDelay = sumDelay / float64(n)
++		}
++		b.MinDelay = round2(b.MinDelay)
++		b.AvgDelay = round2(b.AvgDelay)
++		b.MaxSpeed = round2(b.MaxSpeed)
++		fam.Batches = append(fam.Batches, b)
++	}
++	if len(fam.Batches) > 14 {
++		fam.Batches = fam.Batches[len(fam.Batches)-14:]
++	}
++	latestBatch := fam.Batches[len(fam.Batches)-1]
++	fam.Latest = &latestBatch
++
++	top := append([]Entry(nil), last.rows...)
++	sort.SliceStable(top, func(i, j int) bool {
++		if top[i].Delay == top[j].Delay {
++			return top[i].Speed > top[j].Speed
++		}
++		return top[i].Delay < top[j].Delay
++	})
++	// 同一 IP 在一批里可能重复出现（历史合并），只留第一条
++	seenIP := make(map[string]struct{}, len(top))
++	dedup := top[:0]
++	for _, e := range top {
++		if _, ok := seenIP[e.IP]; ok {
++			continue
++		}
++		seenIP[e.IP] = struct{}{}
++		dedup = append(dedup, e)
++	}
++	top = dedup
++	if len(top) > 10 {
++		top = top[:10]
++	}
++	fam.Top = top
++	return fam
++}
++
++// LoadPayload reads the two history csv files from dir.
++func LoadPayload(dir string) Payload {
++	p := Payload{Dir: dir, GeneratedAt: time.Now().Unix()}
++	p.V4 = LoadFamily(filepath.Join(dir, "ip_history.csv"))
++	p.V6 = LoadFamily(filepath.Join(dir, "ip_history_ipv6.csv"))
++	p.Available = p.V4 != nil || p.V6 != nil
++	if !p.Available {
++		p.Error = "还没有同步数据，先在测速机运行 sync-optip.ps1"
++	}
++	return p
++}
+diff --git a/internal/util/optip/optip_test.go b/internal/util/optip/optip_test.go
+new file mode 100644
+index 00000000..4d9ba00e
+--- /dev/null
++++ b/internal/util/optip/optip_test.go
+@@ -0,0 +1,67 @@
++package optip
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestLoadPayload(t *testing.T) {
++	dir := t.TempDir()
++	v4 := "IP,Delay,Speed,Loss,Colo,Timestamp\n" +
++		"2.2.2.2,40.0,10.00,0,HKG,2026-01-01 10:00:00\n" +
++		"1.1.1.1,50.0,12.00,0,HKG,2026-01-01 10:00:00\n" +
++		"4.4.4.4,30.0,20.00,0,HKG,2026-01-02 10:00:00\n" +
++		"4.4.4.4,35.0,18.00,0,HKG(香港),2026-01-02 10:00:00\n" +
++		"5.5.5.5,20.0,8.00,0,NRT,2026-01-02 10:00:00\n" +
++		"6.6.6.6,25.0,6.00,0,NRT,2026-01-02 10:00:00\n"
++	v6 := "IP,Delay,Speed,Loss,Colo,Timestamp\n" +
++		"2606::1,90.0,8.00,0.00,2026-01-01 11:00:00\n" +
++		"2606::2,80.0,9.00,0.00,2026-01-01 11:00:00\n"
++	if err := os.WriteFile(filepath.Join(dir, "ip_history.csv"), []byte(v4), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "ip_history_ipv6.csv"), []byte(v6), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	p := LoadPayload(dir)
++	if !p.Available || p.V4 == nil || p.V6 == nil {
++		t.Fatalf("payload unavailable: %+v", p)
++	}
++	if p.V4.Rows != 6 || len(p.V4.Batches) != 2 {
++		t.Fatalf("v4 rows/batches = %d/%d", p.V4.Rows, len(p.V4.Batches))
++	}
++	lb := p.V4.Latest
++	if lb == nil || lb.Time != "2026-01-02 10:00:00" || lb.Count != 4 {
++		t.Fatalf("v4 latest = %+v", lb)
++	}
++	if lb.MinDelay != 20 || lb.AvgDelay != 27.5 {
++		t.Fatalf("v4 latest delay stats min=%v avg=%v", lb.MinDelay, lb.AvgDelay)
++	}
++	if len(p.V4.Top) != 3 {
++		t.Fatalf("v4 top len = %d (duplicate IP not deduped?)", len(p.V4.Top))
++	}
++	if p.V4.Top[0].IP != "5.5.5.5" || p.V4.Top[1].IP != "6.6.6.6" || p.V4.Top[2].IP != "4.4.4.4" {
++		t.Fatalf("v4 top order = %+v", p.V4.Top)
++	}
++
++	// v6 rows have 5 columns (no Colo column)
++	if p.V6.Rows != 2 || p.V6.Latest == nil || p.V6.Latest.Count != 2 || p.V6.Latest.MinDelay != 80 {
++		t.Fatalf("v6 parsed wrong: rows=%d latest=%+v", p.V6.Rows, p.V6.Latest)
++	}
++	// v4 batch ordering must be ascending by time (old 2026/1/2 layout also parsed)
++	if p.V4.Batches[0].Time != "2026-01-01 10:00:00" {
++		t.Fatalf("batch order broken: %+v", p.V4.Batches)
++	}
++}
++
++func TestLoadPayloadEmpty(t *testing.T) {
++	p := LoadPayload(t.TempDir())
++	if p.Available {
++		t.Fatalf("empty dir should be unavailable")
++	}
++	if p.Error == "" {
++		t.Fatalf("expected error hint when no data")
++	}
++}
+diff --git a/internal/web/controller/api.go b/internal/web/controller/api.go
+index 526e0d82..6f7415c6 100644
+--- a/internal/web/controller/api.go
++++ b/internal/web/controller/api.go
+@@ -269,6 +269,19 @@ func (a *APIController) initRouter(g *gin.RouterGroup, router http.Handler) {
+ 	hosts := api.Group("/hosts")
+ 	a.hostController = NewHostController(hosts)
+ 
++	// Daily traffic — read-only view of the external collector (x-ui_daily.sh).
++	NewDailyController(api.Group("/daily"))
++
++	// Certificates — scans acme.sh + nginx ssl dirs and probes live TLS per SNI.
++	NewCertsController(api.Group("/certs"))
++
++	// Selected IP speedtest history (csv pushed from the test box) + Reality heartbeat.
++	NewOptipController(api.Group("/optip"))
++	NewRealityProbeController(api.Group("/reality"))
++
++	// Ops: service/port/tunnel checks, quick reloads, logs and login stats.
++	NewOpsController(api.Group("/ops"))
++
+ 	// Settings + Xray config management live under the API surface too, so the
+ 	// same API token drives them. Paths are /panel/api/setting/* and
+ 	// /panel/api/xray/*.
+diff --git a/internal/web/controller/certs.go b/internal/web/controller/certs.go
+new file mode 100644
+index 00000000..b35465a9
+--- /dev/null
++++ b/internal/web/controller/certs.go
+@@ -0,0 +1,323 @@
++package controller
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/gin-gonic/gin"
++)
++
++// CertEntry is one certificate file discovered on the host.
++type CertEntry struct {
++	Domain     string   `json:"domain" example:"heat.hondac.top"`
++	SANs       []string `json:"sans"`
++	Issuer     string   `json:"issuer" example:"Let's Encrypt"`
++	NotBefore  int64    `json:"notBefore"`
++	NotAfter   int64    `json:"notAfter"`
++	DaysLeft   int      `json:"daysLeft" example:"67"`
++	Serial     string   `json:"serial"`
++	SourcePath string   `json:"sourcePath"`
++	Kind       string   `json:"kind" example:"acme"` // acme | nginx
++	SelfSigned bool     `json:"selfSigned"`
++	InUse      []string `json:"inUse"` // server_name blocks referencing this file
++}
++
++// ProbeEntry is what the host actually serves on :443 for a given SNI.
++type ProbeEntry struct {
++	Host     string   `json:"host" example:"heat.hondac.top"`
++	Ok       bool     `json:"ok"`
++	Error    string   `json:"error,omitempty"`
++	Domain   string   `json:"domain"`
++	SANs     []string `json:"sans"`
++	Issuer   string   `json:"issuer"`
++	NotAfter int64    `json:"notAfter"`
++	DaysLeft int      `json:"daysLeft"`
++	Matched  bool     `json:"matched"`
++}
++
++// CertsPayload is what the panel's certificate page renders.
++type CertsPayload struct {
++	Certs       []CertEntry  `json:"certs"`
++	Probes      []ProbeEntry `json:"probes"`
++	GeneratedAt int64        `json:"generatedAt"`
++}
++
++// CertsController lists every certificate on the host and probes live TLS.
++type CertsController struct {
++	BaseController
++}
++
++// NewCertsController creates the controller and registers its routes.
++func NewCertsController(g *gin.RouterGroup) *CertsController {
++	a := &CertsController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *CertsController) initRouter(g *gin.RouterGroup) {
++	g.GET("/list", a.list)
++	g.POST("/renew", a.renew)
++}
++
++var certRenewMu sync.Mutex
++
++// renew runs acme.sh --renew for one domain. The domain must have an
++// existing /root/.acme.sh/<domain>{,_ecc} directory (whitelist, no injection).
++// For domains registered with --install-cert acme.sh itself copies the new
++// files and reloads nginx (Le_ReloadCmd); heat.hondac.top is read straight
++// from .acme.sh by the panel, so a panel restart is needed to pick it up.
++func (a *CertsController) renew(c *gin.Context) {
++	var body struct {
++		Domain string `json:"domain"`
++	}
++	if err := c.ShouldBindJSON(&body); err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	domain := strings.TrimSpace(body.Domain)
++	if domain == "" || strings.ContainsAny(domain, "/ \t;|&$`\"'()[]{}<>\\") || strings.HasPrefix(domain, "-") {
++		jsonObj(c, nil, errors.New("invalid domain"))
++		return
++	}
++	eccDir := filepath.Join("/root/.acme.sh", domain+"_ecc")
++	rsaDir := filepath.Join("/root/.acme.sh", domain)
++	ecc := false
++	if _, err := os.Stat(filepath.Join(eccDir, "fullchain.cer")); err == nil {
++		ecc = true
++	} else if _, err := os.Stat(filepath.Join(rsaDir, "fullchain.cer")); err != nil {
++		jsonObj(c, nil, fmt.Errorf("no acme.sh certificate for %s", domain))
++		return
++	}
++	if !certRenewMu.TryLock() {
++		jsonObj(c, nil, errors.New("renew already running, try again later"))
++		return
++	}
++	defer certRenewMu.Unlock()
++
++	args := []string{"--renew", "-d", domain, "--force"}
++	if ecc {
++		args = append(args, "--ecc")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, "/root/.acme.sh/acme.sh", args...)
++	out, err := cmd.CombinedOutput()
++	text := tailLines(string(out), 12)
++
++	reloaded := false
++	if err == nil {
++		if _, e := runCmdTimed(15*time.Second, "sh", "-c", "nginx -t >/dev/null 2>&1 && nginx -s reload"); e == nil {
++			reloaded = true
++		}
++	}
++	jsonObj(c, map[string]any{
++		"domain":        domain,
++		"success":       err == nil,
++		"output":        text,
++		"nginxReloaded": reloaded,
++	}, err)
++}
++
++var serverNameRe = regexp.MustCompile(`(?m)^\s*server_name\s+([^;]+);`)
++
++func (a *CertsController) list(c *gin.Context) {
++	p := CertsPayload{Certs: []CertEntry{}, Probes: []ProbeEntry{}, GeneratedAt: time.Now().Unix()}
++	// 单张证书解析异常时返回已收集到的部分，而不是整页 500
++	defer func() {
++		if r := recover(); r != nil {
++			jsonObj(c, p, nil)
++		}
++	}()
++
++	// 1) 扫描证书文件：acme.sh 源 + nginx 目录副本
++	type srcFile struct {
++		path string
++		kind string
++	}
++	var files []srcFile
++	if m, _ := filepath.Glob("/root/.acme.sh/*/fullchain.cer"); len(m) > 0 {
++		for _, f := range m {
++			files = append(files, srcFile{f, "acme"})
++		}
++	}
++	if m, _ := filepath.Glob("/etc/nginx/ssl/*/fullchain.*"); len(m) > 0 {
++		for _, f := range m {
++			// 只认正式后缀，排除 fullchain.pem.bak-20260921 这类历史备份
++			base := filepath.Base(f)
++			if !strings.HasSuffix(base, ".pem") && !strings.HasSuffix(base, ".cer") && !strings.HasSuffix(base, ".crt") {
++				continue
++			}
++			files = append(files, srcFile{f, "nginx"})
++		}
++	}
++
++	seenSerial := map[string]bool{}
++	for _, sf := range files {
++		entry, serial, ok := readCertFile(sf.path, sf.kind)
++		if !ok {
++			continue
++		}
++		if seenSerial[serial] {
++			continue
++		}
++		seenSerial[serial] = true
++		p.Certs = append(p.Certs, entry)
++	}
++	sort.Slice(p.Certs, func(i, j int) bool { return p.Certs[i].DaysLeft < p.Certs[j].DaysLeft })
++
++	// 2) 从 nginx 配置收集 server_name，做线上 TLS 探测
++	hosts := collectServerNames()
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	sem := make(chan struct{}, 4)
++	for _, h := range hosts {
++		wg.Add(1)
++		go func(host string) {
++			defer wg.Done()
++			sem <- struct{}{}
++			defer func() { <-sem }()
++			pe := probeTLS(host)
++			mu.Lock()
++			p.Probes = append(p.Probes, pe)
++			mu.Unlock()
++		}(h)
++	}
++	wg.Wait()
++	sort.Slice(p.Probes, func(i, j int) bool { return p.Probes[i].Host < p.Probes[j].Host })
++
++	jsonObj(c, p, nil)
++}
++
++func daysLeft(t time.Time) int {
++	return int(time.Until(t).Hours() / 24)
++}
++
++func readCertFile(path, kind string) (CertEntry, string, bool) {
++	var e CertEntry
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return e, "", false
++	}
++	var cert *x509.Certificate
++	for {
++		var block *pem.Block
++		block, data = pem.Decode(data)
++		if block == nil {
++			break
++		}
++		if block.Type == "CERTIFICATE" {
++			c, err := x509.ParseCertificate(block.Bytes)
++			if err != nil {
++				continue
++			}
++			cert = c
++			break // fullchain 第一张就是叶证书
++		}
++	}
++	if cert == nil {
++		return e, "", false
++	}
++
++	e.Domain = cert.Subject.CommonName
++	e.SANs = cert.DNSNames
++	// 自签证书的 Organization 可能为空数组，必须先判长度再取下标
++	if len(cert.Issuer.Organization) > 0 {
++		e.Issuer = cert.Issuer.Organization[0]
++	} else {
++		e.Issuer = cert.Issuer.CommonName
++	}
++	e.NotBefore = cert.NotBefore.Unix()
++	e.NotAfter = cert.NotAfter.Unix()
++	e.DaysLeft = daysLeft(cert.NotAfter)
++	e.Serial = cert.SerialNumber.Text(16)
++	e.SourcePath = path
++	e.Kind = kind
++	e.SelfSigned = cert.Subject.String() == cert.Issuer.String()
++	return e, e.Serial, true
++}
++
++// collectServerNames 从 nginx 配置里挖出所有 server_name，去掉占位符
++func collectServerNames() []string {
++	var files []string
++	if m, _ := filepath.Glob("/etc/nginx/conf.d/*.conf"); len(m) > 0 {
++		files = append(files, m...)
++	}
++	if m, _ := filepath.Glob("/etc/nginx/sites-enabled/*"); len(m) > 0 {
++		files = append(files, m...)
++	}
++	files = append(files, "/etc/nginx/nginx.conf")
++
++	set := map[string]bool{}
++	for _, f := range files {
++		data, err := os.ReadFile(f)
++		if err != nil {
++			continue
++		}
++		for _, m := range serverNameRe.FindAllStringSubmatch(string(data), -1) {
++			for _, name := range strings.Fields(m[1]) {
++				name = strings.TrimSpace(name)
++				if name == "" || name == "_" || name == "localhost" || strings.HasPrefix(name, "~") {
++					continue
++				}
++				// 通配符域名不探测（无法直接 dial）
++				if strings.HasPrefix(name, "*.") || strings.ContainsAny(name, "*$") {
++					continue
++				}
++				set[name] = true
++			}
++		}
++	}
++	out := make([]string, 0, len(set))
++	for k := range set {
++		out = append(out, k)
++	}
++	sort.Strings(out)
++	return out
++}
++
++func probeTLS(host string) ProbeEntry {
++	p := ProbeEntry{Host: host}
++	// 这里故意跳过证书校验：目的就是「看该 SNI 实际下发哪张证书」，
++	// 包括域名不匹配、自签、过期的情况；不校验证书链反而更符合审计需求。
++	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 6 * time.Second}, "tcp", host+":443", &tls.Config{
++		ServerName:         host,
++		InsecureSkipVerify: true, //nolint:gosec // 审计用途，只读证书元数据
++		MinVersion:         tls.VersionTLS12,
++	})
++	if err != nil {
++		p.Error = err.Error()
++		return p
++	}
++	defer conn.Close()
++	state := conn.ConnectionState()
++	if len(state.PeerCertificates) == 0 {
++		p.Error = "no peer certificate"
++		return p
++	}
++	cert := state.PeerCertificates[0]
++	p.Ok = true
++	p.Domain = cert.Subject.CommonName
++	p.SANs = cert.DNSNames
++	if len(cert.Issuer.Organization) > 0 {
++		p.Issuer = cert.Issuer.Organization[0]
++	} else {
++		p.Issuer = cert.Issuer.CommonName
++	}
++	p.NotAfter = cert.NotAfter.Unix()
++	p.DaysLeft = daysLeft(cert.NotAfter)
++	p.Matched = cert.VerifyHostname(host) == nil
++	return p
++}
+diff --git a/internal/web/controller/daily.go b/internal/web/controller/daily.go
+new file mode 100644
+index 00000000..eae356df
+--- /dev/null
++++ b/internal/web/controller/daily.go
+@@ -0,0 +1,233 @@
++package controller
++
++import (
++	"crypto/x509"
++	"database/sql"
++	"encoding/pem"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	_ "github.com/mattn/go-sqlite3"
++)
++
++// dailyTrafficDB is the external collector's SQLite file (written by x-ui_daily.sh).
++const dailyTrafficDB = "/var/lib/x-ui-ch/daily.db"
++
++// DailyTrafficRow is one (day, email) slice of the collector's history.
++type DailyTrafficRow struct {
++	Day   string `json:"day" example:"2026-12-12"`
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++}
++
++// DailyHourlyRow is one (hour, email) slice, hour format "2026-12-13 14".
++type DailyHourlyRow struct {
++	Hour  string `json:"hour" example:"2026-12-13 14"`
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++}
++
++// DailyTrafficState is the collector's last sampled cumulative counter per email.
++type DailyTrafficState struct {
++	Email string `json:"email" example:"user1"`
++	Up    int64  `json:"up" example:"1048576"`
++	Down  int64  `json:"down" example:"2097152"`
++	Ts    int64  `json:"ts" example:"1735689600"`
++}
++
++// DailyTrafficPayload is what the panel's traffic page renders.
++type DailyTrafficPayload struct {
++	Rows        []DailyTrafficRow   `json:"rows"`
++	Hourly      []DailyHourlyRow    `json:"hourly"`
++	State       []DailyTrafficState `json:"state"`
++	DBPath      string              `json:"dbPath" example:"/var/lib/x-ui-ch/daily.db"`
++	Available   bool                `json:"available" example:"true"`
++	Error       string              `json:"error,omitempty"`
++	GeneratedAt int64               `json:"generatedAt" example:"1735689600"`
++}
++
++// CertInfo is one certificate found under acme.sh.
++type CertInfo struct {
++	Domain    string `json:"domain" example:"heat.hondac.top"`
++	NotAfter  int64  `json:"notAfter" example:"1800000000"`
++	DaysLeft  int    `json:"daysLeft" example:"67"`
++	SourcePath string `json:"sourcePath"`
++}
++
++// HealthPayload is server-side health for the panel's health card.
++type HealthPayload struct {
++	DiskTotal  uint64     `json:"diskTotal"`
++	DiskFree   uint64     `json:"diskFree"`
++	MemTotal   uint64     `json:"memTotal"`
++	MemAvail   uint64     `json:"memAvail"`
++	Load1      float64    `json:"load1"`
++	Load5      float64    `json:"load5"`
++	Load15     float64    `json:"load15"`
++	UptimeSec  int64      `json:"uptimeSec"`
++	Certs      []CertInfo `json:"certs"`
++	Error      string     `json:"error,omitempty"`
++	GeneratedAt int64     `json:"generatedAt"`
++}
++
++// DailyController serves the externally collected traffic history plus host health.
++type DailyController struct {
++	BaseController
++}
++
++// NewDailyController creates the controller and registers its routes.
++func NewDailyController(g *gin.RouterGroup) *DailyController {
++	a := &DailyController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *DailyController) initRouter(g *gin.RouterGroup) {
++	g.GET("/traffic", a.traffic)
++	g.GET("/health", a.health)
++}
++
++// traffic returns every daily row, hourly buckets and the collector's last sample state.
++func (a *DailyController) traffic(c *gin.Context) {
++	payload := DailyTrafficPayload{
++		Rows:        []DailyTrafficRow{},
++		Hourly:      []DailyHourlyRow{},
++		State:       []DailyTrafficState{},
++		DBPath:      dailyTrafficDB,
++		GeneratedAt: time.Now().Unix(),
++	}
++
++	if _, err := os.Stat(dailyTrafficDB); err != nil {
++		payload.Error = "collector db not found: " + dailyTrafficDB
++		jsonObj(c, payload, nil)
++		return
++	}
++
++	db, err := sql.Open("sqlite3", "file:"+dailyTrafficDB+"?mode=ro")
++	if err != nil {
++		payload.Error = "open failed: " + err.Error()
++		jsonObj(c, payload, nil)
++		return
++	}
++	defer db.Close()
++
++	rows, err := db.Query("SELECT day, email, up, down FROM daily ORDER BY day")
++	if err != nil {
++		payload.Error = "query failed: " + err.Error()
++		jsonObj(c, payload, nil)
++		return
++	}
++	for rows.Next() {
++		var r DailyTrafficRow
++		if err := rows.Scan(&r.Day, &r.Email, &r.Up, &r.Down); err == nil {
++			payload.Rows = append(payload.Rows, r)
++		}
++	}
++	rows.Close()
++
++	// hourly 表是后加的，老库可能没有，查不到就当空
++	if hourlyRows, err := db.Query("SELECT hour, email, up, down FROM hourly ORDER BY hour"); err == nil {
++		for hourlyRows.Next() {
++			var h DailyHourlyRow
++			if err := hourlyRows.Scan(&h.Hour, &h.Email, &h.Up, &h.Down); err == nil {
++				payload.Hourly = append(payload.Hourly, h)
++			}
++		}
++		hourlyRows.Close()
++	}
++
++	if stateRows, err := db.Query("SELECT email, up, down, ts FROM state"); err == nil {
++		for stateRows.Next() {
++			var s DailyTrafficState
++			if err := stateRows.Scan(&s.Email, &s.Up, &s.Down, &s.Ts); err == nil {
++				payload.State = append(payload.State, s)
++			}
++		}
++		stateRows.Close()
++	}
++
++	payload.Available = true
++	jsonObj(c, payload, nil)
++}
++
++// health reports disk, memory, load and certificate expiry for the host.
++func (a *DailyController) health(c *gin.Context) {
++	p := HealthPayload{Certs: []CertInfo{}, GeneratedAt: time.Now().Unix()}
++
++	var st syscall.Statfs_t
++	if err := syscall.Statfs("/", &st); err == nil {
++		p.DiskTotal = st.Blocks * uint64(st.Bsize)
++		p.DiskFree = st.Bavail * uint64(st.Bsize)
++	}
++
++	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
++		for _, line := range strings.Split(string(b), "\n") {
++			f := strings.Fields(line)
++			if len(f) < 2 {
++				continue
++			}
++			v, err := strconv.ParseUint(f[1], 10, 64)
++			if err != nil {
++				continue
++			}
++			switch f[0] {
++			case "MemTotal:":
++				p.MemTotal = v * 1024
++			case "MemAvailable:":
++				p.MemAvail = v * 1024
++			}
++		}
++	}
++
++	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
++		f := strings.Fields(string(b))
++		if len(f) >= 3 {
++			p.Load1, _ = strconv.ParseFloat(f[0], 64)
++			p.Load5, _ = strconv.ParseFloat(f[1], 64)
++			p.Load15, _ = strconv.ParseFloat(f[2], 64)
++		}
++	}
++
++	if b, err := os.ReadFile("/proc/uptime"); err == nil {
++		f := strings.Fields(string(b))
++		if len(f) >= 1 {
++			if v, err := strconv.ParseFloat(f[0], 64); err == nil {
++				p.UptimeSec = int64(v)
++			}
++		}
++	}
++
++	matches, _ := filepath.Glob("/root/.acme.sh/*/fullchain.cer")
++	for _, m := range matches {
++		data, err := os.ReadFile(m)
++		if err != nil {
++			continue
++		}
++		block, _ := pem.Decode(data)
++		if block == nil {
++			continue
++		}
++		cert, err := x509.ParseCertificate(block.Bytes)
++		if err != nil {
++			continue
++		}
++		domain := cert.Subject.CommonName
++		if len(cert.DNSNames) > 0 {
++			domain = cert.DNSNames[0]
++		}
++		p.Certs = append(p.Certs, CertInfo{
++			Domain:     domain,
++			NotAfter:   cert.NotAfter.Unix(),
++			DaysLeft:   int(time.Until(cert.NotAfter).Hours() / 24),
++			SourcePath: m,
++		})
++	}
++
++	jsonObj(c, p, nil)
++}
+diff --git a/internal/web/controller/dist.go b/internal/web/controller/dist.go
+index 96d93498..448836eb 100644
+--- a/internal/web/controller/dist.go
++++ b/internal/web/controller/dist.go
+@@ -6,6 +6,8 @@ import (
+ 	htmlpkg "html"
+ 	"io/fs"
+ 	"net/http"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"time"
+ 
+@@ -22,6 +24,16 @@ func SetDistFS(fsys fs.FS) {
+ 	distFS = fsys
+ }
+ 
++// readDistPage reads a page from the live external dist dir when one is
++// configured (config.DistDir(), checked per request, so uploading the dir takes
++// effect without a panel restart); otherwise from the embedded copy.
++func readDistPage(name string) ([]byte, error) {
++	if dir := config.DistDir(); dir != "" {
++		return os.ReadFile(filepath.Join(dir, name))
++	}
++	return fs.ReadFile(distFS, "dist/"+name)
++}
++
+ var distPageBuildTime = time.Now()
+ 
+ // ServeOpenAPISpec returns the generated OpenAPI 3.0 description of the
+@@ -101,7 +113,7 @@ func marshalJSString(s string) string {
+ }
+ 
+ func serveDistPage(c *gin.Context, status int, name string) {
+-	body, err := fs.ReadFile(distFS, "dist/"+name)
++	body, err := readDistPage(name)
+ 	if err != nil {
+ 		c.String(http.StatusInternalServerError, "missing embedded page: %s", name)
+ 		return
+diff --git a/internal/web/controller/ops.go b/internal/web/controller/ops.go
+new file mode 100644
+index 00000000..28586fe6
+--- /dev/null
++++ b/internal/web/controller/ops.go
+@@ -0,0 +1,352 @@
++package controller
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/gin-gonic/gin"
++)
++
++// OpsService is one systemd unit shown on the panel's ops card.
++type OpsService struct {
++	Key    string `json:"key"`
++	Name   string `json:"name"`
++	Active bool   `json:"active"`
++}
++
++// OpsPort is one local listening-port check.
++type OpsPort struct {
++	Label string `json:"label"`
++	OK    bool   `json:"ok"`
++}
++
++// OpsTunnel is the cloudflared tunnel described by /etc/cloudflared/config.yml.
++type OpsTunnel struct {
++	ID        string   `json:"id"`
++	Hostnames []string `json:"hostnames"`
++	Active    bool     `json:"active"`
++}
++
++// OpsSecurity summarises ssh / panel login activity in the last 24h.
++type OpsSecurity struct {
++	SshFailures24h   int      `json:"sshFailures24h"`
++	PanelFails24h    int      `json:"panelFails24h"`
++	PanelOks24h      int      `json:"panelOks24h"`
++	RecentSsh        []string `json:"recentSsh"`
++	RecentPanelFails []string `json:"recentPanelFails"`
++}
++
++// OpsOverviewPayload is the /panel/api/ops/overview response.
++type OpsOverviewPayload struct {
++	Services    []OpsService `json:"services"`
++	Tunnel      *OpsTunnel   `json:"tunnel,omitempty"`
++	Ports       []OpsPort    `json:"ports"`
++	Security    OpsSecurity  `json:"security"`
++	GeneratedAt int64        `json:"generatedAt"`
++}
++
++// OpsController exposes service/port checks, quick actions, logs and login stats.
++type OpsController struct {
++	BaseController
++}
++
++// NewOpsController creates the controller and registers its routes.
++func NewOpsController(g *gin.RouterGroup) *OpsController {
++	a := &OpsController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *OpsController) initRouter(g *gin.RouterGroup) {
++	g.GET("/overview", a.overview)
++	g.POST("/action", a.action)
++	g.GET("/logs", a.logs)
++}
++
++func (a *OpsController) overview(c *gin.Context) {
++	jsonObj(c, collectOpsOverview(), nil)
++}
++
++func (a *OpsController) action(c *gin.Context) {
++	// 面板前端默认以 application/x-www-form-urlencoded 提交，兼容 JSON 与表单两种 body。
++	var body struct {
++		Action string `json:"action"`
++	}
++	raw, _ := io.ReadAll(io.LimitReader(c.Request.Body, 4096))
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) > 0 && trimmed[0] == '{' {
++		if err := json.Unmarshal(trimmed, &body); err != nil {
++			jsonObj(c, nil, err)
++			return
++		}
++	} else if len(trimmed) > 0 {
++		vals, err := url.ParseQuery(string(trimmed))
++		if err != nil {
++			jsonObj(c, nil, err)
++			return
++		}
++		body.Action = vals.Get("action")
++	}
++	if body.Action == "" {
++		jsonObj(c, nil, fmt.Errorf("missing action"))
++		return
++	}
++	var out string
++	var err error
++	switch body.Action {
++	case "reload-nginx":
++		out, err = runCmdTimed(20*time.Second, "sh", "-c", "nginx -t 2>&1 && nginx -s reload 2>&1 && echo nginx reloaded")
++	case "restart-cloudflared":
++		// cloudflared 收到 SIGTERM 后要等活跃长连接退出，优雅退出约 30s，
++		// 用 --no-block 立即下发、不阻塞请求（否则前端/链路会等超时）。
++		out, err = runCmdTimed(10*time.Second, "systemctl", "restart", "--no-block", "cloudflared")
++		if err == nil {
++			out = "restart scheduled"
++		}
++	default:
++		err = fmt.Errorf("unknown action %q", body.Action)
++	}
++	text := ""
++	if err != nil && out != "" {
++		text = tailLines(out, 10)
++	} else if err == nil {
++		text = tailLines(out, 10)
++	}
++	jsonObj(c, map[string]any{"action": body.Action, "success": err == nil, "output": text}, err)
++}
++
++func (a *OpsController) logs(c *gin.Context) {
++	name := c.Query("name")
++	var out string
++	switch name {
++	case "x-ui":
++		out, _ = runCmdTimed(6*time.Second, "journalctl", "-u", "x-ui", "-n", "40", "--no-pager", "--output", "cat")
++	case "cloudflared":
++		out, _ = runCmdTimed(6*time.Second, "journalctl", "-u", "cloudflared", "-n", "40", "--no-pager", "--output", "cat")
++	case "nginx":
++		if b, err := os.ReadFile("/var/log/nginx/error.log"); err == nil {
++			lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
++			if len(lines) > 40 {
++				lines = lines[len(lines)-40:]
++			}
++			out = strings.Join(lines, "\n")
++		}
++	default:
++		jsonObj(c, nil, fmt.Errorf("unknown log %q", name))
++		return
++	}
++	jsonObj(c, map[string]any{"name": name, "text": out, "generatedAt": time.Now().Unix()}, nil)
++}
++
++func runCmdTimed(timeout time.Duration, name string, args ...string) (string, error) {
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, name, args...)
++	out, err := cmd.CombinedOutput()
++	return string(out), err
++}
++
++func unitActive(unit string) bool {
++	out, err := runCmdTimed(4*time.Second, "systemctl", "is-active", unit)
++	return err == nil && strings.TrimSpace(out) == "active"
++}
++
++func dialLocal(addr string) bool {
++	conn, err := net.DialTimeout("tcp", addr, 400*time.Millisecond)
++	if err != nil {
++		return false
++	}
++	_ = conn.Close()
++	return true
++}
++
++func collectOpsOverview() OpsOverviewPayload {
++	p := OpsOverviewPayload{GeneratedAt: time.Now().Unix()}
++
++	p.Services = []OpsService{
++		{Key: "x-ui", Name: "x-ui 面板", Active: unitActive("x-ui")},
++		{Key: "nginx", Name: "nginx", Active: unitActive("nginx")},
++		{Key: "cloudflared", Name: "cloudflared", Active: unitActive("cloudflared")},
++	}
++
++	p.Tunnel = collectTunnelInfo()
++	if p.Tunnel != nil && p.Tunnel.Active {
++		p.Services[2].Active = true
++	}
++
++	portTargets := []struct{ Label, Addr string }{
++		{"443 (nginx)", "127.0.0.1:443"},
++		{"10443 (Reality)", "127.0.0.1:10443"},
++		{"2087 (面板)", "127.0.0.1:2087"},
++		{"8443 (test2)", "127.0.0.1:8443"},
++	}
++	for _, t := range portTargets {
++		p.Ports = append(p.Ports, OpsPort{Label: t.Label, OK: dialLocal(t.Addr)})
++	}
++
++	now := time.Now()
++	p.Security.SshFailures24h, p.Security.RecentSsh = sshFailStats(now.Add(-24*time.Hour), now)
++	p.Security.PanelFails24h, p.Security.PanelOks24h, p.Security.RecentPanelFails = panelLoginStats()
++	if p.Security.RecentSsh == nil {
++		p.Security.RecentSsh = []string{}
++	}
++	if p.Security.RecentPanelFails == nil {
++		p.Security.RecentPanelFails = []string{}
++	}
++	return p
++}
++
++func collectTunnelInfo() *OpsTunnel {
++	data, err := os.ReadFile("/etc/cloudflared/config.yml")
++	if err != nil {
++		return nil
++	}
++	t := &OpsTunnel{Hostnames: []string{}}
++	seen := map[string]bool{}
++	for _, line := range strings.Split(string(data), "\n") {
++		tr := strings.TrimSpace(line)
++		if t.ID == "" && strings.HasPrefix(tr, "tunnel:") {
++			t.ID = strings.TrimSpace(strings.TrimPrefix(tr, "tunnel:"))
++		}
++		if strings.HasPrefix(tr, "- hostname:") {
++			h := strings.TrimSpace(strings.TrimPrefix(tr, "- hostname:"))
++			if h != "" && !seen[h] {
++				seen[h] = true
++				t.Hostnames = append(t.Hostnames, h)
++			}
++		}
++	}
++	sort.Strings(t.Hostnames)
++	t.Active = unitActive("cloudflared")
++	return t
++}
++
++// sshFailStats counts "Failed password" lines from /var/log/secure* within the
++// window. Lines are syslog-timestamped without a year (taken from file mtime).
++func sshFailStats(since, now time.Time) (int, []string) {
++	files, _ := filepath.Glob("/var/log/secure*")
++	sort.Slice(files, func(i, j int) bool {
++		a, _ := os.Stat(files[i])
++		b, _ := os.Stat(files[j])
++		if a == nil || b == nil {
++			return false
++		}
++		return a.ModTime().After(b.ModTime())
++	})
++	count := 0
++	recent := []string{}
++	for _, f := range files {
++		st, err := os.Stat(f)
++		if err != nil {
++			continue
++		}
++		if st.ModTime().Before(since.Add(-48 * time.Hour)) {
++			break
++		}
++		fh, err := os.Open(f)
++		if err != nil {
++			continue
++		}
++		sc := bufio.NewScanner(fh)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		for sc.Scan() {
++			line := sc.Text()
++			if !strings.Contains(line, "Failed password") {
++				continue
++			}
++			ts, ok := parseSyslogTime(line, st.ModTime().Year())
++			if !ok || ts.Before(since) || ts.After(now.Add(6*time.Hour)) {
++				continue
++			}
++			count++
++			if len(recent) < 20 {
++				recent = append(recent, truncateLine(ts.Format("01-02 15:04")+" "+sshdMessage(line), 200))
++			}
++		}
++		_ = fh.Close()
++	}
++	if len(recent) > 5 {
++		recent = recent[len(recent)-5:]
++	}
++	return count, recent
++}
++
++// sshdMessage keeps the part after "sshd[pid]: ".
++func sshdMessage(line string) string {
++	if i := strings.Index(line, "sshd["); i >= 0 {
++		if j := strings.Index(line[i:], "]: "); j >= 0 {
++			return strings.TrimSpace(line[i+j+3:])
++		}
++	}
++	return strings.TrimSpace(line)
++}
++
++func parseSyslogTime(line string, year int) (time.Time, bool) {
++	if len(line) < 15 {
++		return time.Time{}, false
++	}
++	// "Dec 18 09:20:01" -> time.Parse wants a year; try current and previous
++	ts, err := time.Parse("Jan 2 15:04:05 2006", line[:15]+" "+fmt.Sprint(year))
++	if err != nil {
++		return time.Time{}, false
++	}
++	if ts.After(time.Now().Add(24 * time.Hour)) {
++		ts = ts.AddDate(-1, 0, 0)
++	}
++	return ts, true
++}
++
++func truncateLine(s string, n int) string {
++	s = strings.ReplaceAll(s, "\r", "")
++	s = strings.ReplaceAll(s, "\n", " ")
++	if len(s) > n {
++		return s[:n] + "…"
++	}
++	return s
++}
++
++func tailLines(s string, n int) string {
++	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
++	if len(lines) > n {
++		lines = lines[len(lines)-n:]
++	}
++	out := make([]string, 0, len(lines))
++	for _, l := range lines {
++		out = append(out, truncateLine(l, 300))
++	}
++	return strings.Join(out, "\n")
++}
++
++// panelLoginStats reads the panel journal for login successes/failures in 24h.
++func panelLoginStats() (fails, oks int, recentFails []string) {
++	out, _ := runCmdTimed(8*time.Second, "journalctl", "-u", "x-ui", "--since", "24 hours ago", "--no-pager", "--output", "cat")
++	for _, line := range strings.Split(out, "\n") {
++		low := strings.ToLower(line)
++		if strings.Contains(low, "failed login") {
++			fails++
++			if len(recentFails) < 20 {
++				recentFails = append(recentFails, truncateLine(strings.TrimSpace(line), 200))
++			}
++			continue
++		}
++		if strings.Contains(low, "logged in successfully") {
++			oks++
++		}
++	}
++	if len(recentFails) > 5 {
++		recentFails = recentFails[len(recentFails)-5:]
++	}
++	return
++}
+diff --git a/internal/web/controller/optip.go b/internal/web/controller/optip.go
+new file mode 100644
+index 00000000..c72ccef1
+--- /dev/null
++++ b/internal/web/controller/optip.go
+@@ -0,0 +1,30 @@
++package controller
++
++import (
++	"github.com/gin-gonic/gin"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/util/optip"
++)
++
++// optipDataDir holds the speedtest csv files pushed from the Windows test box.
++const optipDataDir = "/var/lib/x-ui-ch/optip"
++
++// OptipController serves the speedtest history read-only.
++type OptipController struct {
++	BaseController
++}
++
++// NewOptipController creates the controller and registers its routes.
++func NewOptipController(g *gin.RouterGroup) *OptipController {
++	a := &OptipController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *OptipController) initRouter(g *gin.RouterGroup) {
++	g.GET("/status", a.status)
++}
++
++func (a *OptipController) status(c *gin.Context) {
++	jsonObj(c, optip.LoadPayload(optipDataDir), nil)
++}
+diff --git a/internal/web/controller/realityprobe.go b/internal/web/controller/realityprobe.go
+new file mode 100644
+index 00000000..32391638
+--- /dev/null
++++ b/internal/web/controller/realityprobe.go
+@@ -0,0 +1,305 @@
++package controller
++
++import (
++	"crypto/tls"
++	"encoding/json"
++	"fmt"
++	"math"
++	"net"
++	"os"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/gin-gonic/gin"
++)
++
++const (
++	realityProbeStatePath = "/var/lib/x-ui-ch/reality_probe.json"
++	realityProbeInterval  = 60 * time.Second
++	realityProbeMaxPoints = 1440 // 60s * 24h
++	realityProbeTimeout   = 5 * time.Second
++)
++
++// RealityProbeSample is one heartbeat measurement.
++type RealityProbeSample struct {
++	T  int64   `json:"t"`
++	OK bool    `json:"ok"`
++	Ms float64 `json:"ms"`
++}
++
++// RealityProbeTarget is one Reality entrypoint (IPv4 or IPv6) and its history.
++type RealityProbeTarget struct {
++	Key         string               `json:"key"`
++	Name        string               `json:"name"`
++	Role        string               `json:"role"`
++	Family      string               `json:"family"`
++	Host        string               `json:"host"`
++	Port        int                  `json:"port"`
++	SNI         string               `json:"sni"`
++	IP          string               `json:"ip,omitempty"`
++	OK          bool                 `json:"ok"`
++	Ms          float64              `json:"ms"`
++	CheckedAt   int64                `json:"checkedAt"`
++	Error       string               `json:"error,omitempty"`
++	SuccessRate float64              `json:"successRate"`
++	AvgMs       float64              `json:"avgMs"`
++	History     []RealityProbeSample `json:"history"`
++}
++
++// RealityProbePayload is what the panel's network page renders for the heartbeat card.
++type RealityProbePayload struct {
++	Targets     []*RealityProbeTarget `json:"targets"`
++	IntervalSec int                   `json:"intervalSec"`
++	GeneratedAt int64                 `json:"generatedAt"`
++}
++
++type realityProbeSpec struct {
++	Key    string
++	Name   string
++	Role   string
++	Family string // ip4 | ip6
++	Host   string
++	Port   int
++	SNI    string
++}
++
++var realityProbeSpecs = []realityProbeSpec{
++	{Key: "v4", Name: "IPv4 · test2.hondac.top", Role: "主力", Family: "ip4", Host: "test2.hondac.top", Port: 10443, SNI: "it.nvidia.com"},
++	{Key: "v6", Name: "IPv6 · aoth.hondac.top", Role: "备用", Family: "ip6", Host: "aoth.hondac.top", Port: 10443, SNI: "it.nvidia.com"},
++}
++
++type realityProbeState struct {
++	mu      sync.Mutex
++	targets []*RealityProbeTarget
++}
++
++var realityProbe = &realityProbeState{}
++var realityProbeOnce sync.Once
++var realityProbeRunning atomic.Bool
++
++// RealityProbeController exposes the heartbeat history.
++type RealityProbeController struct {
++	BaseController
++}
++
++// NewRealityProbeController registers the routes and starts the 60s probe loop.
++func NewRealityProbeController(g *gin.RouterGroup) *RealityProbeController {
++	c := &RealityProbeController{}
++	c.initRouter(g)
++	realityProbeOnce.Do(startRealityProbeLoop)
++	return c
++}
++
++func (c *RealityProbeController) initRouter(g *gin.RouterGroup) {
++	g.GET("/status", c.status)
++	g.POST("/probe", c.probe)
++}
++
++// probe 立即触发一轮探测（不等 60s 定时器）。
++func (c *RealityProbeController) probe(ctx *gin.Context) {
++	started := false
++	if realityProbeRunning.CompareAndSwap(false, true) {
++		started = true
++		go func() {
++			defer realityProbeRunning.Store(false)
++			probeAllRealityTargetsNoGuard()
++		}()
++	}
++	jsonObj(ctx, map[string]any{"started": started}, nil)
++}
++
++func (c *RealityProbeController) status(ctx *gin.Context) {
++	jsonObj(ctx, realityProbeSnapshot(), nil)
++}
++
++func realityProbeSnapshot() RealityProbePayload {
++	realityProbe.mu.Lock()
++	defer realityProbe.mu.Unlock()
++	targets := make([]*RealityProbeTarget, 0, len(realityProbe.targets))
++	for _, t := range realityProbe.targets {
++		cp := *t
++		cp.History = append([]RealityProbeSample(nil), t.History...)
++		targets = append(targets, &cp)
++	}
++	return RealityProbePayload{
++		Targets:     targets,
++		IntervalSec: int(realityProbeInterval / time.Second),
++		GeneratedAt: time.Now().Unix(),
++	}
++}
++
++func startRealityProbeLoop() {
++	realityProbeInit()
++	go func() {
++		// 面板重启时 xray 子进程还在拉起，先等一会儿再开始探测，免得记一条假失败
++		time.Sleep(15 * time.Second)
++		probeAllRealityTargets()
++		ticker := time.NewTicker(realityProbeInterval)
++		defer ticker.Stop()
++		for range ticker.C {
++			probeAllRealityTargets()
++		}
++	}()
++}
++
++func realityProbeInit() {
++	realityProbe.mu.Lock()
++	defer realityProbe.mu.Unlock()
++
++	realityProbe.targets = make([]*RealityProbeTarget, 0, len(realityProbeSpecs))
++	for _, sp := range realityProbeSpecs {
++		realityProbe.targets = append(realityProbe.targets, &RealityProbeTarget{
++			Key: sp.Key, Name: sp.Name, Role: sp.Role, Family: sp.Family,
++			Host: sp.Host, Port: sp.Port, SNI: sp.SNI,
++			History: []RealityProbeSample{},
++		})
++	}
++
++	if b, err := os.ReadFile(realityProbeStatePath); err == nil {
++		var saved struct {
++			Targets []*RealityProbeTarget `json:"targets"`
++		}
++		if json.Unmarshal(b, &saved) == nil {
++			byKey := make(map[string]*RealityProbeTarget, len(saved.Targets))
++			for _, s := range saved.Targets {
++				if s != nil {
++					byKey[s.Key] = s
++				}
++			}
++			for _, t := range realityProbe.targets {
++				s := byKey[t.Key]
++				if s == nil {
++					continue
++				}
++				t.IP = s.IP
++				t.OK = s.OK
++				t.Ms = s.Ms
++				t.CheckedAt = s.CheckedAt
++				t.Error = s.Error
++				t.History = s.History
++				if len(t.History) > realityProbeMaxPoints {
++					t.History = t.History[len(t.History)-realityProbeMaxPoints:]
++				}
++			}
++		}
++	}
++	upsertRealityStatsLocked()
++}
++
++// upsertRealityStatsLocked recomputes success rate and average latency from history.
++func upsertRealityStatsLocked() {
++	for _, t := range realityProbe.targets {
++		var okCount int
++		var sumMs float64
++		for _, s := range t.History {
++			if s.OK {
++				okCount++
++				sumMs += s.Ms
++			}
++		}
++		if len(t.History) > 0 {
++			t.SuccessRate = math.Round(float64(okCount)/float64(len(t.History))*10000) / 100
++		} else {
++			t.SuccessRate = 0
++		}
++		if okCount > 0 {
++			t.AvgMs = math.Round(sumMs/float64(okCount)*10) / 10
++		} else {
++			t.AvgMs = 0
++		}
++	}
++}
++
++func saveRealityProbeStateLocked() {
++	b, err := json.Marshal(struct {
++		Targets []*RealityProbeTarget `json:"targets"`
++	}{Targets: realityProbe.targets})
++	if err != nil {
++		return
++	}
++	_ = os.WriteFile(realityProbeStatePath, b, 0o644)
++}
++
++type realityProbeResult struct {
++	ip  string
++	ms  float64
++	err error
++}
++
++func probeAllRealityTargets() {
++	if !realityProbeRunning.CompareAndSwap(false, true) {
++		return
++	}
++	defer realityProbeRunning.Store(false)
++	probeAllRealityTargetsNoGuard()
++}
++
++func probeAllRealityTargetsNoGuard() {
++	results := make([]realityProbeResult, len(realityProbeSpecs))
++	for i, sp := range realityProbeSpecs {
++		ip, ms, err := probeRealityTarget(sp)
++		results[i] = realityProbeResult{ip: ip, ms: ms, err: err}
++	}
++
++	now := time.Now()
++	realityProbe.mu.Lock()
++	defer realityProbe.mu.Unlock()
++	for i, t := range realityProbe.targets {
++		r := results[i]
++		t.IP = r.ip
++		t.OK = r.err == nil
++		t.Ms = r.ms
++		t.CheckedAt = now.Unix()
++		if r.err != nil {
++			t.Error = r.err.Error()
++		} else {
++			t.Error = ""
++		}
++		t.History = append(t.History, RealityProbeSample{T: now.Unix(), OK: t.OK, Ms: t.Ms})
++		if len(t.History) > realityProbeMaxPoints {
++			t.History = t.History[len(t.History)-realityProbeMaxPoints:]
++		}
++	}
++	upsertRealityStatsLocked()
++	saveRealityProbeStateLocked()
++}
++
++// probeRealityTarget resolves the host, dials the Reality port and completes a
++// TLS handshake with the configured SNI. Success means the entrypoint answers.
++func probeRealityTarget(sp realityProbeSpec) (string, float64, error) {
++	ips, lerr := net.LookupIP(sp.Host)
++	if lerr != nil {
++		return "", 0, fmt.Errorf("DNS 解析失败: %v", lerr)
++	}
++	var chosen net.IP
++	for _, cand := range ips {
++		is4 := cand.To4() != nil
++		if (sp.Family == "ip4" && is4) || (sp.Family == "ip6" && !is4) {
++			chosen = cand
++			break
++		}
++	}
++	if chosen == nil {
++		return "", 0, fmt.Errorf("没有 IPv4/IPv6 解析结果")
++	}
++
++	addr := net.JoinHostPort(chosen.String(), strconv.Itoa(sp.Port))
++	start := time.Now()
++	dialer := &net.Dialer{Timeout: realityProbeTimeout}
++	raw, derr := dialer.Dial("tcp", addr)
++	if derr != nil {
++		return chosen.String(), 0, derr
++	}
++	defer raw.Close()
++
++	conn := tls.Client(raw, &tls.Config{ServerName: sp.SNI, InsecureSkipVerify: true}) //nolint:gosec // probing our own TLS endpoint
++	_ = conn.SetDeadline(time.Now().Add(realityProbeTimeout))
++	if herr := conn.Handshake(); herr != nil {
++		return chosen.String(), 0, herr
++	}
++	ms := float64(time.Since(start).Microseconds()) / 1000.0
++	_ = conn.Close()
++	return chosen.String(), math.Round(ms*10) / 10, nil
++}
+diff --git a/internal/web/translation/ar-EG.json b/internal/web/translation/ar-EG.json
+index 5e6436f9..ada6e625 100644
+--- a/internal/web/translation/ar-EG.json
++++ b/internal/web/translation/ar-EG.json
+@@ -134,7 +134,10 @@
+     "themeLight": "فاتح",
+     "themeDark": "داكن",
+     "themeUltraDark": "داكن فائق",
+-    "themeSystem": "النظام"
++    "themeSystem": "النظام",
++    "dailyTraffic": "حركة المرور اليومية",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "زيارة",
+       "yourBrand": "علامتك التجارية هنا",
+       "yourBrandText": "ضع شركتك أمام آلاف مسؤولي الخوادم الذين يفتحون 3X-UI كل يوم."
++    },
++    "daily": {
++      "title": "حركة المرور اليومية",
++      "intro": "الاستخدام اليومي لكل عميل"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/en-US.json b/internal/web/translation/en-US.json
+index b556f289..5d342a6e 100644
+--- a/internal/web/translation/en-US.json
++++ b/internal/web/translation/en-US.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Light",
+     "themeDark": "Dark",
+     "themeUltraDark": "Ultra Dark",
+-    "themeSystem": "System"
++    "themeSystem": "System",
++    "dailyTraffic": "Daily Traffic",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Visit",
+       "yourBrand": "Your brand here",
+       "yourBrandText": "Put your company in front of thousands of server admins who open 3X-UI every day."
++    },
++    "daily": {
++      "title": "Daily Traffic",
++      "intro": "Per-client daily usage"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/es-ES.json b/internal/web/translation/es-ES.json
+index fcb027f2..ea23a7ad 100644
+--- a/internal/web/translation/es-ES.json
++++ b/internal/web/translation/es-ES.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Claro",
+     "themeDark": "Oscuro",
+     "themeUltraDark": "Ultra oscuro",
+-    "themeSystem": "Sistema"
++    "themeSystem": "Sistema",
++    "dailyTraffic": "Tráfico diario",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Visitar",
+       "yourBrand": "Tu marca aquí",
+       "yourBrandText": "Muestra tu empresa a miles de administradores de servidores que abren 3X-UI cada día."
++    },
++    "daily": {
++      "title": "Tráfico diario",
++      "intro": "Uso diario por cliente"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/fa-IR.json b/internal/web/translation/fa-IR.json
+index f52e84ea..aae24b2b 100644
+--- a/internal/web/translation/fa-IR.json
++++ b/internal/web/translation/fa-IR.json
+@@ -134,7 +134,10 @@
+     "themeLight": "روشن",
+     "themeDark": "تیره",
+     "themeUltraDark": "تیره فوق‌العاده",
+-    "themeSystem": "سیستم"
++    "themeSystem": "سیستم",
++    "dailyTraffic": "ترافیک روزانه",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "مشاهده",
+       "yourBrand": "جای برند شما",
+       "yourBrandText": "شرکت خود را جلوی چشم هزاران ادمین سروری بگذارید که هر روز 3X-UI را باز می‌کنند."
++    },
++    "daily": {
++      "title": "ترافیک روزانه",
++      "intro": "مصرف روزانه به تفکیک کاربر"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/id-ID.json b/internal/web/translation/id-ID.json
+index ed3bc113..d761a292 100644
+--- a/internal/web/translation/id-ID.json
++++ b/internal/web/translation/id-ID.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Terang",
+     "themeDark": "Gelap",
+     "themeUltraDark": "Gelap Ultra",
+-    "themeSystem": "Sistem"
++    "themeSystem": "Sistem",
++    "dailyTraffic": "Trafik Harian",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Kunjungi",
+       "yourBrand": "Merek Anda di sini",
+       "yourBrandText": "Tampilkan perusahaan Anda kepada ribuan admin server yang membuka 3X-UI setiap hari."
++    },
++    "daily": {
++      "title": "Trafik Harian",
++      "intro": "Pemakaian harian per klien"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/ja-JP.json b/internal/web/translation/ja-JP.json
+index a9f558af..5c8e26b7 100644
+--- a/internal/web/translation/ja-JP.json
++++ b/internal/web/translation/ja-JP.json
+@@ -134,7 +134,10 @@
+     "themeLight": "ライト",
+     "themeDark": "ダーク",
+     "themeUltraDark": "ウルトラダーク",
+-    "themeSystem": "システム"
++    "themeSystem": "システム",
++    "dailyTraffic": "日別トラフィック",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "訪問",
+       "yourBrand": "ここにあなたのブランドを",
+       "yourBrandText": "毎日 3X-UI を開く何千人ものサーバー管理者に御社をアピールできます。"
++    },
++    "daily": {
++      "title": "日別トラフィック",
++      "intro": "クライアント別の日別使用量"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/pt-BR.json b/internal/web/translation/pt-BR.json
+index c09513d2..85227496 100644
+--- a/internal/web/translation/pt-BR.json
++++ b/internal/web/translation/pt-BR.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Claro",
+     "themeDark": "Escuro",
+     "themeUltraDark": "Ultra escuro",
+-    "themeSystem": "Sistema"
++    "themeSystem": "Sistema",
++    "dailyTraffic": "Tráfego Diário",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Visitar",
+       "yourBrand": "Sua marca aqui",
+       "yourBrandText": "Coloque sua empresa diante de milhares de administradores de servidores que abrem o 3X-UI todos os dias."
++    },
++    "daily": {
++      "title": "Tráfego Diário",
++      "intro": "Uso diário por cliente"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/ru-RU.json b/internal/web/translation/ru-RU.json
+index 3d653048..9e92d450 100644
+--- a/internal/web/translation/ru-RU.json
++++ b/internal/web/translation/ru-RU.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Светлая",
+     "themeDark": "Тёмная",
+     "themeUltraDark": "Ультратёмная",
+-    "themeSystem": "Системная"
++    "themeSystem": "Системная",
++    "dailyTraffic": "Суточный трафик",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Перейти",
+       "yourBrand": "Здесь может быть ваш бренд",
+       "yourBrandText": "Покажите свою компанию тысячам администраторов серверов, которые каждый день открывают 3X-UI."
++    },
++    "daily": {
++      "title": "Суточный трафик",
++      "intro": "Суточный расход по клиентам"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/sk-SK.json b/internal/web/translation/sk-SK.json
+index 2d3805ee..abe5138c 100644
+--- a/internal/web/translation/sk-SK.json
++++ b/internal/web/translation/sk-SK.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Svetlá",
+     "themeDark": "Tmavá",
+     "themeUltraDark": "Ultra tmavá",
+-    "themeSystem": "Systém"
++    "themeSystem": "Systém",
++    "dailyTraffic": "Denná prevádzka",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Navštíviť",
+       "yourBrand": "Miesto pre vašu značku",
+       "yourBrandText": "Predstavte svoju spoločnosť tisícom správcov serverov, ktorí denne otvárajú 3X-UI."
++    },
++    "daily": {
++      "title": "Denná prevádzka",
++      "intro": "Denná spotreba podľa klienta"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/tr-TR.json b/internal/web/translation/tr-TR.json
+index 5e74b288..dc275244 100644
+--- a/internal/web/translation/tr-TR.json
++++ b/internal/web/translation/tr-TR.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Açık",
+     "themeDark": "Koyu",
+     "themeUltraDark": "Ultra koyu",
+-    "themeSystem": "Sistem"
++    "themeSystem": "Sistem",
++    "dailyTraffic": "Günlük Trafik",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Ziyaret et",
+       "yourBrand": "Markanız burada",
+       "yourBrandText": "Şirketinizi her gün 3X-UI açan binlerce sunucu yöneticisinin önüne çıkarın."
++    },
++    "daily": {
++      "title": "Günlük Trafik",
++      "intro": "İstemci başına günlük kullanım"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/uk-UA.json b/internal/web/translation/uk-UA.json
+index 7b6a72e1..de09405f 100644
+--- a/internal/web/translation/uk-UA.json
++++ b/internal/web/translation/uk-UA.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Світла",
+     "themeDark": "Темна",
+     "themeUltraDark": "Ультратемна",
+-    "themeSystem": "Системна"
++    "themeSystem": "Системна",
++    "dailyTraffic": "Добовий трафік",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Перейти",
+       "yourBrand": "Тут може бути ваш бренд",
+       "yourBrandText": "Покажіть свою компанію тисячам адміністраторів серверів, які щодня відкривають 3X-UI."
++    },
++    "daily": {
++      "title": "Добовий трафік",
++      "intro": "Добові витрати за клієнтами"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/vi-VN.json b/internal/web/translation/vi-VN.json
+index 52a37ad8..ed2b371b 100644
+--- a/internal/web/translation/vi-VN.json
++++ b/internal/web/translation/vi-VN.json
+@@ -134,7 +134,10 @@
+     "themeLight": "Sáng",
+     "themeDark": "Tối",
+     "themeUltraDark": "Siêu tối",
+-    "themeSystem": "Hệ thống"
++    "themeSystem": "Hệ thống",
++    "dailyTraffic": "Lưu lượng hàng ngày",
++    "certs": "Certificates",
++    "network": "Network"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "Truy cập",
+       "yourBrand": "Thương hiệu của bạn ở đây",
+       "yourBrandText": "Đưa công ty bạn đến hàng nghìn quản trị viên máy chủ mở 3X-UI mỗi ngày."
++    },
++    "daily": {
++      "title": "Lưu lượng hàng ngày",
++      "intro": "Mức dùng hàng ngày theo máy khách"
++    },
++    "certs": {
++      "title": "Certificates"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
+index 075c355d..a3b56278 100644
+--- a/internal/web/translation/zh-CN.json
++++ b/internal/web/translation/zh-CN.json
+@@ -134,7 +134,10 @@
+     "themeLight": "浅色",
+     "themeDark": "深色",
+     "themeUltraDark": "极致深色",
+-    "themeSystem": "跟随系统"
++    "themeSystem": "跟随系统",
++    "dailyTraffic": "每日流量",
++    "certs": "证书管理",
++    "network": "网络监控"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "访问",
+       "yourBrand": "您的品牌展示位",
+       "yourBrandText": "让每天打开 3X-UI 的数千名服务器管理员看到您的公司。"
++    },
++    "daily": {
++      "title": "每日流量",
++      "intro": "按客户端统计的每日用量"
++    },
++    "certs": {
++      "title": "证书管理"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
+index 430e9d26..248e94ba 100644
+--- a/internal/web/translation/zh-TW.json
++++ b/internal/web/translation/zh-TW.json
+@@ -134,7 +134,10 @@
+     "themeLight": "淺色",
+     "themeDark": "深色",
+     "themeUltraDark": "極致深色",
+-    "themeSystem": "跟隨系統"
++    "themeSystem": "跟隨系統",
++    "dailyTraffic": "每日流量",
++    "certs": "憑證管理",
++    "network": "網路監控"
+   },
+   "pages": {
+     "login": {
+@@ -2910,6 +2913,13 @@
+       "visit": "造訪",
+       "yourBrand": "您的品牌展示位",
+       "yourBrandText": "讓每天打開 3X-UI 的數千名伺服器管理員看到您的公司。"
++    },
++    "daily": {
++      "title": "每日流量",
++      "intro": "按用戶端統計的每日用量"
++    },
++    "certs": {
++      "title": "憑證管理"
+     }
+   },
+   "tgbot": {
+diff --git a/internal/web/web.go b/internal/web/web.go
+index f7ea9ac5..f6861dbc 100644
+--- a/internal/web/web.go
++++ b/internal/web/web.go
+@@ -13,6 +13,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -78,6 +79,18 @@ type wrapDistFS struct {
+ 	dist embed.FS
+ }
+ 
++// liveDistAssetsFS serves the external dist/assets dir when config.DistDir() is
++// set (/usr/local/x-ui/dist or XUI_DIST_DIR), read per request so a frontend-only
++// upload shows up without restarting the panel; otherwise the embedded assets.
++type liveDistAssetsFS struct{}
++
++func (liveDistAssetsFS) Open(name string) (fs.File, error) {
++	if dir := config.DistDir(); dir != "" {
++		return os.Open(filepath.Join(dir, "assets", filepath.FromSlash(name)))
++	}
++	return (&wrapDistFS{dist: distFS}).Open(name)
++}
++
+ func (f *wrapDistFS) Open(name string) (fs.File, error) {
+ 	file, err := f.dist.Open("dist/assets/" + name)
+ 	if err != nil {
+@@ -279,7 +292,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
+ 	// so the Vite watcher's incremental rebuilds show up without
+ 	// restarting the binary; in prod we serve the embedded dist FS
+ 	// rooted at `dist/assets/`.
+-	var assetsFS fs.FS = &wrapDistFS{dist: distFS}
++	var assetsFS fs.FS = liveDistAssetsFS{}
+ 	if config.IsDebug() {
+ 		assetsFS = os.DirFS("internal/web/dist/assets")
+ 	}
+diff --git a/push-dist.sh b/push-dist.sh
+new file mode 100644
+index 00000000..aa939152
+--- /dev/null
++++ b/push-dist.sh
+@@ -0,0 +1,34 @@
++#!/usr/bin/env bash
++# 前端热更新：只构建 dist → tar 传服务器 → 解到 /usr/local/x-ui/dist
++# 面板检测到 /usr/local/x-ui/dist/index.html 就改从外置目录读（每请求读盘），
++# 所以不用重启 x-ui（xray 不断流）、不用编 Go、不用传 94MB 二进制。~5-10 秒。
++#
++#   ./push-dist.sh              构建前端 + 上传
++#   ./push-dist.sh --no-build   跳过 npm build，直接上传现有 internal/web/dist
++set -e
++cd "$(dirname "$0")"
++
++V6='2607:9d00:2000:204::67c3:909b'
++T0=$(date +%s)
++
++if [ "${1:-}" != "--no-build" ]; then
++  echo "== 1/3 前端构建"
++  ( cd frontend && npm run build )
++fi
++
++echo "== 2/3 上传 dist（IPv6 直连，gzip -1 流式）"
++tar -C internal/web/dist -cf - . | gzip -1 | ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" \
++  'rm -rf /usr/local/x-ui/dist.new && mkdir -p /usr/local/x-ui/dist.new && gunzip -c | tar -C /usr/local/x-ui/dist.new -xf -'
++
++echo "== 3/3 切换 + 验证"
++ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" '
++set -e
++rm -rf /usr/local/x-ui/dist.old
++mv /usr/local/x-ui/dist /usr/local/x-ui/dist.old 2>/dev/null || true
++mv /usr/local/x-ui/dist.new /usr/local/x-ui/dist
++rm -rf /usr/local/x-ui/dist.old
++echo "dist files: $(find /usr/local/x-ui/dist -type f | wc -l)"
++curl -sk -o /dev/null -w "panel %{http_code}\n" --max-time 8 https://127.0.0.1:2087/heat/
++'
++
++echo "== 总耗时 $(( $(date +%s) - T0 )) 秒"
+diff --git a/repatch.sh b/repatch.sh
+new file mode 100644
+index 00000000..cd7a3d11
+--- /dev/null
++++ b/repatch.sh
+@@ -0,0 +1,196 @@
++#!/usr/bin/env bash
++# repatch.sh — 3x-ui 官方更新后一键把补丁打回去（面板补丁 + 中文菜单）
++#
++#   ./repatch.sh          自动判断：
++#                           服务器版本 == 本地补丁基线 且二进制含补丁 → 无事可做
++#                           服务器版本 == 补丁基线 但补丁被冲掉   → 快路：装回 /root/xui-patch/x-ui.bin（~15s）
++#                           服务器版本 != 补丁基线              → 全路：fetch tag → apply 补丁 → npm install(按需)
++#                                                                 → build → deploy → 恢复中文菜单
++#   ./repatch.sh --force  强制重编部署（build.sh --fe + deploy.sh --fe --no-build + 中文菜单）
++#   ./repatch.sh --cn     只恢复中文菜单脚本（秒级）
++#
++# 前提：本机已装 git-bash 工具链（_tools/go + _tools/zig）、能 IPv6 直连服务器。
++set -e
++cd "$(dirname "$0")"
++
++V6='2607:9d00:2000:204::67c3:909b'
++SSH=(ssh -6 -o StrictHostKeyChecking=no -o LogLevel=ERROR "root@[$V6]")
++SCP=(scp -6 -o StrictHostKeyChecking=no -o LogLevel=ERROR)
++T0=$(date +%s)
++MODE=auto
++case "${1:-}" in
++  --force) MODE=force ;;
++  --cn) MODE=cn ;;
++  "") ;;
++  *) echo "用法: $0 [--force|--cn]"; exit 2 ;;
++esac
++
++step() { echo "== $*"; }
++elapsed() { echo "   累计 $(( $(date +%s) - T0 )) 秒"; }
++
++# ---------- 远端状态（一次 ssh 拿全） ----------
++read_state() {
++  local out
++  out=$("${SSH[@]}" 'echo "VER=$(/usr/local/x-ui/x-ui -v 2>/dev/null | tail -1)"; echo "DAILY=$(grep -ac "panel/api/daily/traffic" /usr/local/x-ui/x-ui 2>/dev/null || true)"; echo "CN=$(grep -c "每日流量" /usr/bin/x-ui 2>/dev/null || true)"; echo "ACT=$(systemctl is-active x-ui 2>/dev/null || true)"')
++  SV=$(echo "$out" | sed -n 's/^VER=//p')
++  SD=$(echo "$out" | sed -n 's/^DAILY=//p')
++  SC=$(echo "$out" | sed -n 's/^CN=//p')
++  SA=$(echo "$out" | sed -n 's/^ACT=//p')
++  echo "   服务器: x-ui $SV | 补丁接口 ${SD:-?} | 中文菜单 ${SC:-?} | ${SA:-?}"
++}
++
++# ---------- 恢复中文菜单（服务器有缓存 /root/xui-ch/x-ui_CN.sh 就直接 cp） ----------
++recover_cn() {
++  step "恢复中文菜单 /usr/bin/x-ui"
++  local cache=/root/xui-ch/x-ui_CN.sh src=../x-ui_CN.sh
++  if ! "${SSH[@]}" "test -f $cache"; then
++    if [ ! -f "$src" ]; then
++      curl -fLs --socks5-hostname 127.0.0.1:10808 -o "$src" \
++        https://raw.githubusercontent.com/honda338/x-ui-ch/master/x-ui_CN.sh
++    fi
++    bash -n "$src"
++    "${SSH[@]}" "mkdir -p /root/xui-ch"
++    "${SCP[@]}" "$src" "root@[$V6]:$cache"
++  fi
++  "${SSH[@]}" "bash -n $cache && cp -f /usr/bin/x-ui /usr/bin/x-ui.bak.\$(date +%Y%m%d_%H%M%S) && cp -f $cache /usr/bin/x-ui && chmod 755 /usr/bin/x-ui && echo '   中文菜单已恢复'"
++}
++
++# ---------- 快路：服务器版本没变，只是二进制被官方覆盖回原版 ----------
++fast_patch() {
++  step "快路：装回 /root/xui-patch/x-ui.bin"
++  "${SSH[@]}" 'bash -s' <<'REMOTE'
++set -e
++SRC=/root/xui-patch/x-ui.bin
++[ -f "$SRC" ] || { echo "!! 服务器缺 $SRC"; exit 3; }
++M=$(head -c 4 "$SRC" | od -An -tx1 | tr -d ' \n')
++[ "$M" = "7f454c46" ] || { echo "!! 补丁源不是 ELF"; exit 1; }
++grep -aq 'panel/api/daily/traffic' "$SRC" || { echo "!! 补丁源缺 daily 接口"; exit 1; }
++ldd "$SRC" 2>&1 | grep -q 'not a dynamic executable' || { echo "!! 补丁源是动态链接，拒绝"; exit 1; }
++TS=$(date +%Y%m%d_%H%M%S)
++cp -f /usr/local/x-ui/x-ui /usr/local/x-ui/x-ui.bak.$TS
++cp -f "$SRC" /usr/local/x-ui/x-ui && chmod 755 /usr/local/x-ui/x-ui
++systemctl restart x-ui
++for _ in $(seq 1 40); do systemctl is-active --quiet x-ui && break; sleep 0.5; done
++if ! systemctl is-active --quiet x-ui; then
++  cp -f /usr/local/x-ui/x-ui.bak.$TS /usr/local/x-ui/x-ui
++  systemctl restart x-ui
++  echo "!! 启动失败，已回滚"; exit 1
++fi
++ls -1t /usr/local/x-ui/x-ui.bak.* 2>/dev/null | tail -n +3 | xargs -r rm -f
++echo "   已装回，备份 x-ui.bak.$TS"
++REMOTE
++}
++
++# ---------- 全路：服务器是新版本，需要重编补丁 ----------
++full_patch() {
++  local base_tag base_ver new_ver patch_file
++  base_tag=$(git tag --merged HEAD --sort=-v:refname | head -1)
++  base_ver=${base_tag#v}
++  new_ver="$SV"
++  [ -n "$new_ver" ] || { echo "!! 读不到服务器版本"; exit 1; }
++  step "全路：本地补丁基线 $base_tag → 服务器 v$new_ver"
++
++  step "1/6 备份数据库 /etc/x-ui/x-ui.db"
++  "${SSH[@]}" 'cp -f /etc/x-ui/x-ui.db /root/x-ui.db.bak.$(date +%Y%m%d_%H%M%S) && ls -1t /root/x-ui.db.bak* | head -1'
++
++  patch_file="../xui-ch-patch-${base_tag}.patch"
++  if [ ! -f "$patch_file" ]; then
++    git diff --binary "$base_tag" HEAD > "$patch_file"
++  fi
++  echo "   补丁文件: $patch_file ($(wc -c < "$patch_file" | tr -d ' ') 字节)"
++
++  step "2/6 拉官方 tag v$new_ver"
++  if git rev-parse -q --verify "refs/tags/v$new_ver" >/dev/null; then
++    echo "   本地已有 tag"
++  else
++    git -c http.proxy=socks5h://127.0.0.1:10808 fetch origin tag "v$new_ver"
++  fi
++
++  step "3/6 分支 patch-$new_ver 打补丁"
++  if git show-ref --verify --quiet "refs/heads/patch-$new_ver"; then
++    git checkout -q "patch-$new_ver"
++  else
++    git checkout -q -b "patch-$new_ver" "v$new_ver"
++  fi
++  if [ "$(git rev-parse HEAD)" = "$(git rev-parse "v$new_ver^{commit}")" ]; then
++    if ! git apply --3way --whitespace=nowarn "$patch_file"; then
++      echo "!! 补丁冲突，需要人工解决："
++      echo "   冲突文件: $(git diff --name-only --diff-filter=U | tr '\n' ' ')"
++      echo "   解决后: git add -A && git -c user.name=honda338 -c user.email=honda338@users.noreply.github.com commit --no-verify -m 'x-ui-ch patch on v$new_ver'"
++      echo "   再跑:   ./repatch.sh --force"
++      exit 2
++    fi
++    git add -A
++    git -c user.name=honda338 -c user.email=honda338@users.noreply.github.com commit -q --no-verify \
++      -m "x-ui-ch patch on v$new_ver"
++    echo "   补丁已提交 $(git rev-parse --short HEAD)"
++  else
++    echo "   分支已有补丁提交，跳过 apply"
++  fi
++
++  step "4/6 前端依赖"
++  if git diff --quiet "$base_tag" "v$new_ver" -- frontend/package.json; then
++    echo "   package.json 无变化，跳过 npm install"
++  else
++    ( cd frontend && HTTPS_PROXY=http://127.0.0.1:10809 HTTP_PROXY=http://127.0.0.1:10809 npm install )
++  fi
++
++  step "5/6 编译 build.sh --fe"
++  bash build.sh --fe
++
++  step "6/6 部署 deploy.sh --fe --no-build"
++  bash deploy.sh --fe --no-build
++}
++
++# ---------- 验证（一次 ssh 拿全） ----------
++verify() {
++  step "验证"
++  "${SSH[@]}" 'bash -s' <<'REMOTE'
++echo "   版本: $(/usr/local/x-ui/x-ui -v 2>/dev/null | tail -1)"
++echo "   x-ui: $(systemctl is-active x-ui)   xray: $(pgrep -f xray-linux >/dev/null && echo active || echo DOWN)"
++echo "   daily接口: $(grep -ac "panel/api/daily/traffic" /usr/local/x-ui/x-ui)  optip接口: $(grep -ac "panel/api/optip" /usr/local/x-ui/x-ui)  DailyPage: $(grep -ac "DailyPage-" /usr/local/x-ui/x-ui)"
++echo "   中文菜单: $(grep -c "每日流量" /usr/bin/x-ui 2>/dev/null || true)"
++echo "   heat: $(curl -sk -o /dev/null -w "%{http_code}" --resolve heat.hondac.top:2087:127.0.0.1 --max-time 6 https://heat.hondac.top:2087/heat/)"
++echo "   磁盘: $(df -h / | awk "NR==2{print \$4}") free"
++REMOTE
++}
++
++# ---------- 主流程 ----------
++if [ "$MODE" = cn ]; then
++  recover_cn
++  verify
++  elapsed
++  exit 0
++fi
++
++read_state
++
++if [ "$MODE" = force ]; then
++  step "强制重编部署"
++  bash build.sh --fe
++  bash deploy.sh --fe --no-build
++  recover_cn
++else
++  base_tag=$(git tag --merged HEAD --sort=-v:refname | head -1)
++  base_ver=${base_tag#v}
++  if [ "$SV" = "$base_ver" ]; then
++    if [ "${SD:-0}" = 0 ]; then
++      if ! fast_patch; then
++        echo "快路不可用，转全路重编"
++        full_patch
++        recover_cn
++      fi
++    fi
++    if [ "${SC:-0}" = 0 ]; then recover_cn; fi
++    if [ "${SD:-0}" != 0 ] && [ "${SC:-0}" != 0 ]; then
++      echo "已是最新补丁态（$SV），无需操作"
++    fi
++  else
++    echo "   服务器版本 $SV 与本地补丁基线 $base_ver 不同，走全路重编"
++    full_patch
++    recover_cn
++  fi
++fi
++
++verify
++elapsed
