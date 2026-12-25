@@ -30,11 +30,11 @@ else
 fi
 
 echo "== 2/3 上传（IPv6 直连，gzip -1 流式：101MB→40MB，37s→15s）"
-time gzip -1 -c x-ui-musl | ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" \
+time gzip -1 -c x-ui-musl | ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" \
   'cat > /root/xui-patch/x-ui.bin.incoming.gz && gunzip -f /root/xui-patch/x-ui.bin.incoming.gz'
 
 echo "== 3/3 部署+验证"
-ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
+ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
 set -e
 F=/root/xui-patch/x-ui.bin.incoming
 M=$(head -c 4 $F | od -An -tx1 | tr -d ' \n')

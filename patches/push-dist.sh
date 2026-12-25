@@ -17,11 +17,11 @@ if [ "${1:-}" != "--no-build" ]; then
 fi
 
 echo "== 2/3 上传 dist（IPv6 直连，gzip -1 流式）"
-tar -C internal/web/dist -cf - . | gzip -1 | ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" \
+tar -C internal/web/dist -cf - . | gzip -1 | ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" \
   'rm -rf /usr/local/x-ui/dist.new && mkdir -p /usr/local/x-ui/dist.new && gunzip -c | tar -C /usr/local/x-ui/dist.new -xf -'
 
 echo "== 3/3 切换 + 验证"
-ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" '
+ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" '
 set -e
 rm -rf /usr/local/x-ui/dist.old
 mv /usr/local/x-ui/dist /usr/local/x-ui/dist.old 2>/dev/null || true

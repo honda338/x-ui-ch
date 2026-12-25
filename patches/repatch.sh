@@ -14,7 +14,7 @@ set -e
 cd "$(dirname "$0")"
 
 V6='2607:9d00:2000:204::67c3:909b'
-SSH=(ssh -6 -o StrictHostKeyChecking=no -o LogLevel=ERROR "root@[$V6]")
+SSH=(ssh -6 -p 9968 -o StrictHostKeyChecking=no -o LogLevel=ERROR "root@[$V6]")
 SCP=(scp -6 -o StrictHostKeyChecking=no -o LogLevel=ERROR)
 T0=$(date +%s)
 MODE=auto

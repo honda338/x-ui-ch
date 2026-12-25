@@ -67,7 +67,7 @@ index 00000000..31dabff0
 +echo "  ssh hermes-vps  # 然后按 SKILL.md 里的替换+回滚步骤"
 diff --git a/deploy.sh b/deploy.sh
 new file mode 100644
-index 00000000..078c91d6
+index 00000000..128928bb
 --- /dev/null
 +++ b/deploy.sh
 @@ -0,0 +1,82 @@
@@ -103,11 +103,11 @@ index 00000000..078c91d6
 +fi
 +
 +echo "== 2/3 上传（IPv6 直连，gzip -1 流式：101MB→40MB，37s→15s）"
-+time gzip -1 -c x-ui-musl | ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" \
++time gzip -1 -c x-ui-musl | ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" \
 +  'cat > /root/xui-patch/x-ui.bin.incoming.gz && gunzip -f /root/xui-patch/x-ui.bin.incoming.gz'
 +
 +echo "== 3/3 部署+验证"
-+ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
++ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" 'bash -s' <<'REMOTE'
 +set -e
 +F=/root/xui-patch/x-ui.bin.incoming
 +M=$(head -c 4 $F | od -An -tx1 | tr -d ' \n')
@@ -3249,11 +3249,682 @@ index 00000000..ab4db415
 +    </ConfigProvider>
 +  );
 +}
+diff --git a/frontend/src/pages/suspicious/SuspiciousPage.css b/frontend/src/pages/suspicious/SuspiciousPage.css
+new file mode 100644
+index 00000000..1fb63620
+--- /dev/null
++++ b/frontend/src/pages/suspicious/SuspiciousPage.css
+@@ -0,0 +1,225 @@
++/* 可疑 IP 页 —— 汇总卡 + 筛选工具栏 + 可疑 IP 表格 */
++
++.susp-page .susp-inner {
++  max-width: 1180px;
++  margin: 0 auto;
++  padding: 18px 20px 40px;
++}
++
++.susp-header {
++  display: flex;
++  align-items: flex-start;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 14px;
++}
++
++.susp-title {
++  margin-bottom: 2px !important;
++}
++
++.susp-header-right {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  white-space: nowrap;
++}
++
++.susp-updated {
++  font-size: 11.5px;
++  opacity: 0.55;
++}
++
++/* ---------- 顶部汇总 ---------- */
++.susp-stats {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 10px;
++  margin-bottom: 14px;
++}
++
++.susp-stat :where(.ant-card-body) {
++  padding: 12px 14px;
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++
++.susp-stat-k {
++  font-size: 11.5px;
++  opacity: 0.62;
++}
++
++.susp-stat-v {
++  font-size: 24px;
++  font-weight: 700;
++  line-height: 1.2;
++  font-variant-numeric: tabular-nums;
++}
++
++.susp-stat-v.warn {
++  color: #f59e0b;
++}
++
++.susp-stat-v.bad {
++  color: #ef4444;
++}
++
++.susp-stat-d {
++  font-size: 11px;
++  opacity: 0.55;
++}
++
++/* ---------- 工具栏 ---------- */
++.susp-toolbar {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  flex-wrap: wrap;
++  margin-bottom: 10px;
++}
++
++.susp-manual-box {
++  display: flex;
++  gap: 6px;
++  align-items: center;
++  margin-left: auto;
++}
++
++.susp-notice {
++  font-size: 12px;
++  padding: 7px 10px;
++  border-radius: 6px;
++  background: rgba(148, 163, 184, 0.12);
++  margin-bottom: 10px;
++  word-break: break-word;
++}
++
++/* ---------- 表格 ---------- */
++.susp-table-card :where(.ant-card-body) {
++  padding: 4px 4px 2px;
++}
++
++.susp-ip {
++  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
++  font-size: 12px;
++  word-break: break-all;
++}
++
++.susp-manual {
++  font-style: normal;
++  font-size: 10px;
++  color: #f59e0b;
++  border: 1px solid rgba(245, 158, 11, 0.35);
++  background: rgba(245, 158, 11, 0.12);
++  border-radius: 3px;
++  padding: 0 4px;
++  margin-left: 6px;
++  vertical-align: 1px;
++}
++
++.susp-geo {
++  font-size: 12px;
++}
++
++.susp-dim {
++  opacity: 0.35;
++}
++
++.susp-num {
++  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++}
++
++.susp-time {
++  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
++  font-size: 11.5px;
++  opacity: 0.72;
++  white-space: nowrap;
++}
++
++.susp-src-tag {
++  margin-inline-end: 0;
++  font-size: 11px;
++}
++
++.susp-state {
++  display: inline-flex;
++  flex-direction: column;
++  gap: 1px;
++}
++
++.susp-state-line {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  font-size: 12px;
++}
++
++.susp-state-line.blocked {
++  color: #ef4444;
++}
++
++.susp-state-line.open {
++  opacity: 0.6;
++}
++
++.susp-dot {
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: currentColor;
++  display: inline-block;
++  flex: 0 0 7px;
++}
++
++.susp-state small {
++  font-size: 10.5px;
++  opacity: 0.5;
++  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
++}
++
++.susp-foot {
++  margin-top: 10px;
++  font-size: 11.5px;
++  opacity: 0.5;
++  line-height: 1.6;
++}
++
++/* ---------- 确认弹窗 ---------- */
++.susp-modal-body p {
++  margin: 0 0 8px;
++}
++
++.susp-cmd {
++  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
++  font-size: 11.5px;
++  background: rgba(148, 163, 184, 0.12);
++  border-radius: 6px;
++  padding: 8px 10px;
++  white-space: pre-wrap;
++  word-break: break-all;
++  line-height: 1.6;
++  margin: 0 0 8px;
++}
++
++.susp-code {
++  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace;
++  font-size: 13px;
++}
++
++.susp-warn {
++  color: #f59e0b;
++  font-size: 12px;
++}
++
++@media (max-width: 720px) {
++  .susp-stats {
++    grid-template-columns: 1fr;
++  }
++
++  .susp-manual-box {
++    margin-left: 0;
++  }
++}
+diff --git a/frontend/src/pages/suspicious/SuspiciousPage.tsx b/frontend/src/pages/suspicious/SuspiciousPage.tsx
+new file mode 100644
+index 00000000..0135ed92
+--- /dev/null
++++ b/frontend/src/pages/suspicious/SuspiciousPage.tsx
+@@ -0,0 +1,434 @@
++import { useCallback, useEffect, useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Button, Card, ConfigProvider, Empty, Input, Layout, Modal, Select, Spin, Table, Tag, Typography } from 'antd';
++import type { ColumnsType } from 'antd/es/table';
++
++import { useTheme } from '@/hooks/useTheme';
++import AppSidebar from '@/layouts/AppSidebar';
++import { HttpUtil } from '@/utils';
++import './SuspiciousPage.css';
++
++interface SuspiciousItem {
++  ip: string;
++  geo: string;
++  source: string;
++  sourceLabel: string;
++  count: number;
++  lastTs: string;
++  blocked: boolean;
++  blockedBy: string;
++  blockable: boolean;
++  blockableWhy?: string;
++}
++
++interface SuspiciousSummary {
++  tries24h: number;
++  bySource: Record<string, number>;
++  blocked: number;
++  pending: number;
++}
++
++interface SuspiciousPayload {
++  generatedAt: number;
++  windowHours: number;
++  summary: SuspiciousSummary;
++  items: SuspiciousItem[];
++  blockScript: string;
++  fail2banJails: string[];
++  error?: string;
++}
++
++const SRC_COLOR: Record<string, string> = {
++  ssh: 'red',
++  domain: 'orange',
++  frps: 'purple',
++  nginx: 'cyan',
++  history: 'default',
++  unknown: 'default',
++};
++
++const SOURCE_OPTIONS = [
++  { value: 'all', label: '全部来源' },
++  { value: 'ssh', label: 'SSH 爆破' },
++  { value: 'domain', label: '面板域名校验拒' },
++  { value: 'frps', label: 'frps token 失败' },
++  { value: 'nginx', label: 'nginx 未知 Host' },
++  { value: 'history', label: '历史封禁名单' },
++];
++
++function blockedByLabel(by: string): string {
++  if (!by) return '';
++  if (by === 'script' || by === 'manual') return 'block-scanners.sh';
++  if (by.startsWith('fail2ban:')) return `fail2ban ${by.slice('fail2ban:'.length)}`;
++  return by;
++}
++
++function fmtTime(unix: number): string {
++  if (!unix) return '—';
++  const d = new Date(unix * 1000);
++  const p = (n: number) => String(n).padStart(2, '0');
++  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
++}
++
++type ActionRequest = {
++  ip: string;
++  mode: 'block' | 'unblock';
++  sourceLabel?: string;
++  count?: number;
++  manual?: boolean;
++};
++
++export default function SuspiciousPage() {
++  const { t } = useTranslation();
++  const { isDark, isUltra, antdThemeConfig } = useTheme();
++  const [data, setData] = useState<SuspiciousPayload | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [refreshing, setRefreshing] = useState(false);
++  const [srcFilter, setSrcFilter] = useState('all');
++  const [query, setQuery] = useState('');
++  const [manualIp, setManualIp] = useState('');
++  const [notice, setNotice] = useState<string | null>(null);
++  const [actionFor, setActionFor] = useState<ActionRequest | null>(null);
++  const [acting, setActing] = useState(false);
++
++  const load = useCallback(async () => {
++    const msg = await HttpUtil.get<SuspiciousPayload>('/panel/api/suspicious/list', undefined, { silent: true });
++    if (msg.success && msg.obj) {
++      setData(msg.obj);
++      if (msg.obj.error) setNotice(msg.obj.error);
++    } else if (!msg.success) {
++      setNotice(msg.msg || '加载可疑 IP 数据失败');
++    }
++    setLoading(false);
++    setRefreshing(false);
++  }, []);
++
++  useEffect(() => {
++    void load();
++  }, [load]);
++
++  // 轮询：30s 刷新一次（与网络监控页同频）
++  useEffect(() => {
++    const timer = window.setInterval(() => {
++      void load();
++    }, 30000);
++    return () => window.clearInterval(timer);
++  }, [load]);
++
++  const rows = useMemo(() => {
++    const list = data?.items ?? [];
++    const needle = query.trim().toLowerCase();
++    return list.filter(
++      (it) =>
++        (srcFilter === 'all' || it.source === srcFilter) &&
++        (!needle || `${it.ip} ${it.geo} ${it.sourceLabel}`.toLowerCase().includes(needle)),
++    );
++  }, [data, srcFilter, query]);
++
++  const summary = data?.summary;
++
++  const openAction = (req: ActionRequest) => {
++    setNotice(null);
++    setActionFor(req);
++  };
++
++  const handleManualClick = () => {
++    const ip = manualIp.trim();
++    if (!ip) {
++      setNotice('请输入要封禁的 IP（如 1.2.3.4 或 1.2.3.0/24）');
++      return;
++    }
++    if (!/^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(ip)) {
++      setNotice('IP / CIDR 格式不对');
++      return;
++    }
++    openAction({ ip, mode: 'block', manual: true });
++  };
++
++  const runAction = async () => {
++    if (!actionFor || acting) return;
++    setActing(true);
++    const url = actionFor.mode === 'block' ? '/panel/api/suspicious/block' : '/panel/api/suspicious/unblock';
++    const msg = await HttpUtil.post<{ ip?: string }>(url, { ip: actionFor.ip }, { silent: true });
++    setActing(false);
++    setActionFor(null);
++    if (!msg.success) {
++      setNotice(`${actionFor.mode === 'block' ? '封禁' : '解封'}失败：${msg.msg || '未知错误'}`);
++      void load();
++      return;
++    }
++    setNotice(`${actionFor.mode === 'block' ? '已封禁' : '已解封'} ${actionFor.ip}`);
++    void load();
++  };
++
++  const columns: ColumnsType<SuspiciousItem> = [
++    {
++      title: 'IP',
++      dataIndex: 'ip',
++      key: 'ip',
++      width: 190,
++      render: (_, r) => (
++        <span className="susp-ip">
++          {r.ip}
++          {r.blockedBy === 'manual' && <em className="susp-manual">手动</em>}
++        </span>
++      ),
++    },
++    {
++      title: '归属地 / ASN',
++      dataIndex: 'geo',
++      key: 'geo',
++      width: 150,
++      render: (v: string) => (v ? <span className="susp-geo">{v}</span> : <span className="susp-dim">—</span>),
++    },
++    {
++      title: '来源',
++      dataIndex: 'source',
++      key: 'source',
++      width: 150,
++      render: (_, r) => (
++        <Tag color={SRC_COLOR[r.source] || 'default'} className="susp-src-tag">
++          {r.sourceLabel || r.source}
++        </Tag>
++      ),
++    },
++    {
++      title: '次数',
++      dataIndex: 'count',
++      key: 'count',
++      width: 80,
++      align: 'right',
++      sorter: (a, b) => a.count - b.count,
++      render: (v: number) => <span className="susp-num">{v.toLocaleString()}</span>,
++    },
++    {
++      title: '最近时间',
++      dataIndex: 'lastTs',
++      key: 'lastTs',
++      width: 165,
++      sorter: (a, b) => (a.lastTs || '').localeCompare(b.lastTs || ''),
++      render: (v: string) => (v ? <span className="susp-time">{v}</span> : <span className="susp-dim">—</span>),
++    },
++    {
++      title: '状态',
++      dataIndex: 'blocked',
++      key: 'blocked',
++      width: 170,
++      render: (_, r) =>
++        r.blocked ? (
++          <span className="susp-state">
++            <span className="susp-state-line blocked">
++              <i className="susp-dot" />
++              已封 DROP
++            </span>
++            <small>{blockedByLabel(r.blockedBy)}</small>
++          </span>
++        ) : (
++          <span className="susp-state">
++            <span className="susp-state-line open">
++              <i className="susp-dot" />
++              未封
++            </span>
++          </span>
++        ),
++    },
++    {
++      title: '操作',
++      key: 'ops',
++      width: 130,
++      render: (_, r) =>
++        r.blocked ? (
++          <Button size="small" onClick={() => openAction({ ip: r.ip, mode: 'unblock' })}>
++            解封
++          </Button>
++        ) : (
++          <Button
++            size="small"
++            danger
++            disabled={!r.blockable}
++            title={r.blockable ? undefined : r.blockableWhy}
++            onClick={() =>
++              openAction({ ip: r.ip, mode: 'block', sourceLabel: r.sourceLabel, count: r.count })
++            }
++          >
++            封禁
++          </Button>
++        ),
++    },
++  ];
++
++  const pageClass = ['susp-page'];
++  if (isDark) pageClass.push('is-dark');
++  if (isUltra) pageClass.push('is-ultra');
++
++  const bySource = summary?.bySource ?? { ssh: 0, domain: 0, frps: 0, nginx: 0 };
++
++  return (
++    <ConfigProvider theme={antdThemeConfig}>
++      <Layout className={pageClass.join(' ')}>
++        <AppSidebar />
++        <Layout className="content-shell">
++          <Layout.Content className="content-area">
++            <div className="susp-inner">
++              <div className="susp-header">
++                <div>
++                  <Typography.Title level={3} className="susp-title">
++                    {t('menu.suspiciousIp', '可疑 IP')}
++                  </Typography.Title>
++                  <Typography.Text type="secondary">
++                    本台被拒绝 / 爆破 / 扫描来源汇总 · 近 {data?.windowHours ?? 24} 小时窗口 · 只读解析
++                    /var/log/secure、3xui.log、/opt/frp/frps.log、nginx 日志与 fail2ban
++                  </Typography.Text>
++                </div>
++                <div className="susp-header-right">
++                  <span className="susp-updated">
++                    {data ? `更新于 ${fmtTime(data.generatedAt)}` : ''}
++                  </span>
++                  <Button
++                    size="small"
++                    loading={refreshing}
++                    onClick={() => {
++                      setRefreshing(true);
++                      void load();
++                    }}
++                  >
++                    刷新
++                  </Button>
++                </div>
++              </div>
++
++              <Spin spinning={loading} delay={150} aria-live="off">
++                {/* 顶部汇总 */}
++                <div className="susp-stats">
++                  <Card size="small" className="susp-stat">
++                    <span className="susp-stat-k">近 24h 失败 / 扫描尝试</span>
++                    <span className="susp-stat-v warn">{(summary?.tries24h ?? 0).toLocaleString()}</span>
++                    <span className="susp-stat-d">
++                      SSH {bySource.ssh ?? 0} · 面板域名 {bySource.domain ?? 0} · frps {bySource.frps ?? 0} ·
++                      nginx {bySource.nginx ?? 0}
++                    </span>
++                  </Card>
++                  <Card size="small" className="susp-stat">
++                    <span className="susp-stat-k">已封禁 IP（iptables DROP）</span>
++                    <span className="susp-stat-v bad">{(summary?.blocked ?? 0).toLocaleString()}</span>
++                    <span className="susp-stat-d">
++                      block-scanners.sh 开机恢复 · fail2ban {data?.fail2banJails?.join(' / ') ?? '—'}
++                    </span>
++                  </Card>
++                  <Card size="small" className="susp-stat">
++                    <span className="susp-stat-k">待处理 IP（未封）</span>
++                    <span className="susp-stat-v">{(summary?.pending ?? 0).toLocaleString()}</span>
++                    <span className="susp-stat-d">点击行内「封禁」写入脚本并立即生效</span>
++                  </Card>
++                </div>
++
++                {/* 工具栏 */}
++                <div className="susp-toolbar">
++                  <Select
++                    size="small"
++                    aria-label="按来源筛选"
++                    value={srcFilter}
++                    onChange={setSrcFilter}
++                    options={SOURCE_OPTIONS}
++                    style={{ width: 170 }}
++                  />
++                  <Input
++                    size="small"
++                    allowClear
++                    aria-label="搜索 IP 或归属地"
++                    value={query}
++                    onChange={(e) => setQuery(e.target.value)}
++                    placeholder="搜 IP / 归属地"
++                    style={{ width: 200 }}
++                  />
++                  <div className="susp-manual-box">
++                    <Input
++                      size="small"
++                      aria-label="手动输入要封禁的 IP 或 CIDR"
++                      value={manualIp}
++                      onChange={(e) => setManualIp(e.target.value)}
++                      onPressEnter={handleManualClick}
++                      placeholder="手动输入 IP 或 CIDR，如 203.0.113.7"
++                      style={{ width: 240 }}
++                    />
++                    <Button size="small" danger onClick={handleManualClick}>
++                      封禁此 IP
++                    </Button>
++                  </div>
++                </div>
++
++                {notice && <div className="susp-notice">{notice}</div>}
++
++                <Card size="small" className="susp-table-card">
++                  {rows.length === 0 && !loading ? (
++                    <Empty description="没有匹配的可疑 IP" />
++                  ) : (
++                    <Table<SuspiciousItem>
++                      rowKey="ip"
++                      size="small"
++                      pagination={false}
++                      columns={columns}
++                      dataSource={rows}
++                      scroll={{ x: 1030 }}
++                    />
++                  )}
++                </Card>
++
++                <div className="susp-foot">
++                  数据每次请求现扫，不落缓存（geo/ASN 结果有本地缓存）；封禁 = iptables -I INPUT 1 -s{' '}
++                  {'<IP>'} -j DROP 并追加进 {data?.blockScript ?? '/usr/local/bin/block-scanners.sh'}；
++                  解封为反向操作。本机 / 白名单 / Cloudflare / 保留网段会被拒绝封禁。
++                </div>
++              </Spin>
++            </div>
++          </Layout.Content>
++        </Layout>
++      </Layout>
++
++      {/* 封禁 / 解封确认框 */}
++      <Modal
++        open={!!actionFor}
++        title={
++          actionFor?.mode === 'block' ? (
++            <span>
++              ⚠️ 确认封禁 <code className="susp-code">{actionFor.ip}</code>
++            </span>
++          ) : (
++            <span>
++              确认解封 <code className="susp-code">{actionFor?.ip}</code>
++            </span>
++          )
++        }
++        okText={actionFor?.mode === 'block' ? '确认封禁' : '确认解封'}
++        okButtonProps={{ danger: actionFor?.mode === 'block', loading: acting }}
++        cancelText="取消"
++        onOk={() => {
++          void runAction();
++        }}
++        onCancel={() => {
++          if (!acting) setActionFor(null);
++        }}
++        destroyOnHidden
++      >
++        {actionFor?.mode === 'block' ? (
++          <div className="susp-modal-body">
++            <p>
++              {actionFor.manual
++                ? '手动输入，无日志命中记录。'
++                : `${actionFor.sourceLabel || '日志命中'} · 近 24h 命中 ${actionFor.count ?? 0} 次。`}
++            </p>
++            <pre className="susp-cmd">{`iptables -I INPUT 1 -s ${actionFor.ip} -j DROP\n# 并写入 ${data?.blockScript ?? '/usr/local/bin/block-scanners.sh'}\n# （幂等，开机 @reboot 自动恢复）`}</pre>
++            <p className="susp-warn">
++              立即生效：来自该 IP 的所有连接（含 SSH / 面板）将被直接丢弃，直到点「解封」。
++            </p>
++          </div>
++        ) : (
++          <div className="susp-modal-body">
++            <pre className="susp-cmd">{`iptables -D INPUT -s ${actionFor?.ip} -j DROP\n# 从 ${data?.blockScript ?? '/usr/local/bin/block-scanners.sh'} 移除\n# 命中 fail2ban 队列时同时 unbanip`}</pre>
++            <p>解封后该 IP 恢复访问；若它仍在扫描，日志会重新统计出来，需要再封。</p>
++          </div>
++        )}
++      </Modal>
++    </ConfigProvider>
++  );
++}
 diff --git a/frontend/src/routes/panelRoutes.tsx b/frontend/src/routes/panelRoutes.tsx
-index e256cd42..f20a2914 100644
+index e256cd42..dead64ae 100644
 --- a/frontend/src/routes/panelRoutes.tsx
 +++ b/frontend/src/routes/panelRoutes.tsx
-@@ -2,17 +2,19 @@ import { lazy } from 'react';
+@@ -2,17 +2,20 @@ import { lazy } from 'react';
  import type { ComponentType } from 'react';
  import {
    ApiOutlined,
@@ -3265,6 +3936,7 @@ index e256cd42..f20a2914 100644
    GlobalOutlined,
    ImportOutlined,
 +  SafetyCertificateOutlined,
++  SafetyOutlined,
    SettingOutlined,
    SwapOutlined,
    TagsOutlined,
@@ -3274,7 +3946,7 @@ index e256cd42..f20a2914 100644
  } from '@ant-design/icons';
  
  const IndexPage = lazy(() => import('@/pages/index/IndexPage'));
-@@ -24,7 +26,9 @@ const HostsPage = lazy(() => import('@/pages/hosts/HostsPage'));
+@@ -24,7 +27,10 @@ const HostsPage = lazy(() => import('@/pages/hosts/HostsPage'));
  const SettingsPage = lazy(() => import('@/pages/settings/SettingsPage'));
  const XrayPage = lazy(() => import('@/pages/xray/XrayPage'));
  const ApiDocsPage = lazy(() => import('@/pages/api-docs/ApiDocsPage'));
@@ -3282,20 +3954,22 @@ index e256cd42..f20a2914 100644
 +const DailyPage = lazy(() => import('@/pages/daily/DailyPage'));
 +const CertsPage = lazy(() => import('@/pages/certs/CertsPage'));
 +const NetworkPage = lazy(() => import('@/pages/network/NetworkPage'));
++const SuspiciousPage = lazy(() => import('@/pages/suspicious/SuspiciousPage'));
  
  export interface PanelRoute {
    path: string;
-@@ -39,6 +43,9 @@ export const PANEL_ROUTES: PanelRoute[] = [
+@@ -39,6 +45,10 @@ export const PANEL_ROUTES: PanelRoute[] = [
    { path: '/', titleKey: 'menu.dashboard', icon: DashboardOutlined, component: IndexPage },
    { path: '/inbounds', titleKey: 'menu.inbounds', icon: ImportOutlined, component: InboundsPage },
    { path: '/clients', titleKey: 'menu.clients', icon: TeamOutlined, component: ClientsPage },
 +  { path: '/daily', titleKey: 'menu.dailyTraffic', icon: AreaChartOutlined, component: DailyPage },
 +  { path: '/certs', titleKey: 'menu.certs', icon: SafetyCertificateOutlined, component: CertsPage },
 +  { path: '/network', titleKey: 'menu.network', icon: WifiOutlined, component: NetworkPage },
++  { path: '/suspicious', titleKey: 'menu.suspiciousIp', icon: SafetyOutlined, component: SuspiciousPage },
    { path: '/groups', titleKey: 'menu.groups', icon: TagsOutlined, component: GroupsPage },
    { path: '/nodes', titleKey: 'menu.nodes', icon: ClusterOutlined, component: NodesPage },
    { path: '/hosts', titleKey: 'menu.hosts', icon: GlobalOutlined, component: HostsPage },
-@@ -47,7 +54,6 @@ export const PANEL_ROUTES: PanelRoute[] = [
+@@ -47,7 +57,6 @@ export const PANEL_ROUTES: PanelRoute[] = [
    { path: '/settings', titleKey: 'menu.settings', icon: SettingOutlined, component: SettingsPage },
    { path: '/xray', titleKey: 'menu.xray', icon: ToolOutlined, component: XrayPage },
    { path: '/api-docs', titleKey: 'menu.apiDocs', icon: ApiOutlined, component: ApiDocsPage },
@@ -3642,10 +4316,10 @@ index 00000000..4d9ba00e
 +	}
 +}
 diff --git a/internal/web/controller/api.go b/internal/web/controller/api.go
-index 526e0d82..6f7415c6 100644
+index 526e0d82..8c536336 100644
 --- a/internal/web/controller/api.go
 +++ b/internal/web/controller/api.go
-@@ -269,6 +269,19 @@ func (a *APIController) initRouter(g *gin.RouterGroup, router http.Handler) {
+@@ -269,6 +269,22 @@ func (a *APIController) initRouter(g *gin.RouterGroup, router http.Handler) {
  	hosts := api.Group("/hosts")
  	a.hostController = NewHostController(hosts)
  
@@ -3661,6 +4335,9 @@ index 526e0d82..6f7415c6 100644
 +
 +	// Ops: service/port/tunnel checks, quick reloads, logs and login stats.
 +	NewOpsController(api.Group("/ops"))
++
++	// Suspicious IP: read-only log mining + manual iptables/block-scanners block.
++	NewSuspiciousController(api.Group("/suspicious"))
 +
  	// Settings + Xray config management live under the API surface too, so the
  	// same API token drives them. Paths are /panel/api/setting/* and
@@ -4977,11 +5654,1091 @@ index 00000000..32391638
 +	_ = conn.Close()
 +	return chosen.String(), math.Round(ms*10) / 10, nil
 +}
+diff --git a/internal/web/controller/suspicious.go b/internal/web/controller/suspicious.go
+new file mode 100644
+index 00000000..55f38320
+--- /dev/null
++++ b/internal/web/controller/suspicious.go
+@@ -0,0 +1,971 @@
++package controller
++
++import (
++	"bufio"
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/gin-gonic/gin"
++)
++
++// Suspicious IP page — read-only log mining (secure / 3xui.log / frps.log / nginx)
++// + manual block/unblock (iptables INPUT DROP + persisted into block-scanners.sh).
++const (
++	suspiciousWindow   = 24 * time.Hour
++	suspiciousGeoCache = "/var/lib/x-ui-ch/suspicious-geo.json"
++	blockScannersPath  = "/usr/local/bin/block-scanners.sh"
++	iptablesBin        = "/usr/sbin/iptables"
++	fail2banClientBin  = "/usr/bin/fail2ban-client"
++	geoiplookupBin     = "/usr/bin/geoiplookup"
++	geoiplookup6Bin    = "/usr/bin/geoiplookup6"
++)
++
++var suspiciousJails = []string{"sshd", "recidive", "3x-ipl", "frps"}
++
++var suspiciousSourceLabels = map[string]string{
++	"ssh":     "SSH 爆破",
++	"domain":  "面板域名校验拒",
++	"frps":    "frps token 失败",
++	"nginx":   "nginx 未知 Host",
++	"history": "历史封禁名单",
++	"unknown": "未知来源",
++}
++
++// 来源展示优先级（同 IP 多来源时按次数最多者为准）。
++var suspiciousSourceOrder = []string{"ssh", "domain", "frps", "nginx"}
++
++// SuspiciousItem is one row of the suspicious IP table.
++type SuspiciousItem struct {
++	IP           string `json:"ip"`
++	Geo          string `json:"geo"`
++	Source       string `json:"source"`
++	SourceLabel  string `json:"sourceLabel"`
++	Count        int    `json:"count"`
++	LastTs       string `json:"lastTs"`
++	Blocked      bool   `json:"blocked"`
++	BlockedBy    string `json:"blockedBy"`
++	Blockable    bool   `json:"blockable"`
++	BlockableWhy string `json:"blockableWhy,omitempty"`
++}
++
++// SuspiciousSummary is the top three stat cards.
++type SuspiciousSummary struct {
++	Tries24h int            `json:"tries24h"`
++	BySource map[string]int `json:"bySource"`
++	Blocked  int            `json:"blocked"`
++	Pending  int            `json:"pending"`
++}
++
++// SuspiciousPayload is the /panel/api/suspicious/list response.
++type SuspiciousPayload struct {
++	GeneratedAt  int64             `json:"generatedAt"`
++	WindowHours  int               `json:"windowHours"`
++	Summary      SuspiciousSummary `json:"summary"`
++	Items        []SuspiciousItem  `json:"items"`
++	BlockScript  string            `json:"blockScript"`
++	Fail2banJail []string          `json:"fail2banJails"`
++	Error        string            `json:"error,omitempty"`
++}
++
++// SuspiciousController serves the suspicious IP page.
++type SuspiciousController struct {
++	BaseController
++}
++
++// NewSuspiciousController creates the controller and registers its routes.
++func NewSuspiciousController(g *gin.RouterGroup) *SuspiciousController {
++	a := &SuspiciousController{}
++	a.initRouter(g)
++	return a
++}
++
++func (a *SuspiciousController) initRouter(g *gin.RouterGroup) {
++	g.GET("/list", a.list)
++	g.POST("/block", a.block)
++	g.POST("/unblock", a.unblock)
++}
++
++func (a *SuspiciousController) list(c *gin.Context) {
++	jsonObj(c, collectSuspiciousPayload(), nil)
++}
++
++func (a *SuspiciousController) block(c *gin.Context) {
++	ip := readSuspiciousBodyIP(c)
++	target, out, err := blockSuspiciousIP(ip)
++	if err != nil {
++		jsonObj(c, map[string]any{"ip": target, "blocked": false, "output": out}, err)
++		return
++	}
++	jsonObj(c, map[string]any{"ip": target, "blocked": true, "output": out}, nil)
++}
++
++func (a *SuspiciousController) unblock(c *gin.Context) {
++	ip := readSuspiciousBodyIP(c)
++	target, out, err := unblockSuspiciousIP(ip)
++	if err != nil {
++		jsonObj(c, map[string]any{"ip": target, "blocked": true, "output": out}, err)
++		return
++	}
++	jsonObj(c, map[string]any{"ip": target, "blocked": false, "output": out}, nil)
++}
++
++// readSuspiciousBodyIP accepts the frontend's form-encoded POST as well as JSON.
++func readSuspiciousBodyIP(c *gin.Context) string {
++	raw, _ := io.ReadAll(io.LimitReader(c.Request.Body, 4096))
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) > 0 && trimmed[0] == '{' {
++		var body struct {
++			IP string `json:"ip"`
++		}
++		if err := json.Unmarshal(trimmed, &body); err == nil {
++			return strings.TrimSpace(body.IP)
++		}
++		return ""
++	}
++	if len(trimmed) > 0 {
++		if vals, err := url.ParseQuery(string(trimmed)); err == nil {
++			return strings.TrimSpace(vals.Get("ip"))
++		}
++	}
++	return strings.TrimSpace(c.Query("ip"))
++}
++
++// ───────────────────────── 网段：白名单 / 保护段 ─────────────────────────
++
++func parseCIDRList(items ...string) []*net.IPNet {
++	out := make([]*net.IPNet, 0, len(items))
++	for _, s := range items {
++		_, n, err := net.ParseCIDR(s)
++		if err == nil {
++			out = append(out, n)
++		}
++	}
++	return out
++}
++
++// 面板/用户白名单网段：用户自己的 IPv6 段、家宽段、常用出口 IP、服务器自身。
++var suspiciousAllowNets = parseCIDRList(
++	"127.0.0.0/8", "::1/128",
++	"192.119.88.133/32", // 本机源站 IPv4
++	"2607:9d00:2000:204::/64", // 本机 / 用户 IPv6 出口段
++	"2607:9d00:2000:204::67c3:909b/128", "2607:9d00:2000:204::1811:b15c/128",
++	"2409:8a55:22a9:2634::/64", // 家宽移动 v6 段
++	"14.20.165.118/32",         // 公司出口
++	"223.73.237.191/32",        // 备用出口
++)
++
++// Cloudflare 全部回源网段（CF 来源不算扫描，也绝不允许封）。
++var suspiciousCFNets = parseCIDRList(
++	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
++	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
++	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
++	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
++	"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
++	"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
++)
++
++// 私网 / 保留地址：永不显示为可疑，也绝不允许封。
++var suspiciousReservedNets = parseCIDRList(
++	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
++	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
++	"::/128", "fc00::/7", "fe80::/10", "ff00::/8",
++)
++
++// 日志采集阶段直接丢弃这些网段的命中。
++var suspiciousIgnoreNets = concatNets(suspiciousAllowNets, suspiciousCFNets, suspiciousReservedNets)
++
++// 封禁目标命中的保护段：白名单 + 保留 + Cloudflare。
++var suspiciousProtectNets = concatNets(suspiciousAllowNets, suspiciousCFNets, suspiciousReservedNets)
++
++func concatNets(groups ...[]*net.IPNet) []*net.IPNet {
++	var out []*net.IPNet
++	for _, g := range groups {
++		out = append(out, g...)
++	}
++	return out
++}
++
++func ipInNets(ip net.IP, nets []*net.IPNet) bool {
++	if ip == nil {
++		return false
++	}
++	for _, n := range nets {
++		if n.Contains(ip) {
++			return true
++		}
++	}
++	return false
++}
++
++// cidrOverlapsNets reports whether ip/cidrBits intersects any protected network.
++func cidrOverlapsNets(ip net.IP, cidrBits int, nets []*net.IPNet) bool {
++	v4 := ip.To4()
++	if v4 == nil {
++		return true
++	}
++	self := &net.IPNet{IP: v4.Mask(net.CIDRMask(cidrBits, 32)), Mask: net.CIDRMask(cidrBits, 32)}
++	for _, n := range nets {
++		if n.IP.To4() == nil {
++			continue
++		}
++		if self.Contains(n.IP) || n.Contains(self.IP) {
++			return true
++		}
++	}
++	return false
++}
++
++// ───────────────────────── 日志解析 ─────────────────────────
++
++var (
++	sshPwdRe     = regexp.MustCompile(`(?:Failed password|Invalid user).* from ([0-9a-fA-F:.]+) port \d+`)
++	sshTimeRe    = regexp.MustCompile(`^([A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2}) `)
++	xuiDomainRe  = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) .*Domain check failed.*IP=(\S+)`)
++	frpsLoginRe  = regexp.MustCompile(`client login info: ip \[([^\]]+)\]`)
++	frpsTimeRe   = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})`)
++	frpsTokRe    = regexp.MustCompile(`token in login doesn't match`)
++	nginxAccessRe = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]+)\] "[^"]*" (\d{3}) `)
++	heatCfRe     = regexp.MustCompile(`^(\S+) \| ([^|]+) \| ([^|]+) \| (\d{3})(?: \||$)`)
++	scriptForRe  = regexp.MustCompile(`(?m)^(\s*for net in )([^;]*)(; do\s*)$`)
++	iptDropRe    = regexp.MustCompile(`^-A INPUT -s (\S+) -j DROP\s*$`)
++)
++
++type suspiciousHit struct {
++	source string
++	ip     string
++	t      time.Time
++}
++
++func appendHit(dst []suspiciousHit, source, ipStr string, t time.Time, now time.Time) []suspiciousHit {
++	ip := net.ParseIP(strings.TrimSpace(ipStr))
++	if ip == nil {
++		return dst
++	}
++	if t.IsZero() {
++		return dst
++	}
++	cutoff := now.Add(-suspiciousWindow)
++	if t.Before(cutoff) || t.After(now.Add(10*time.Minute)) {
++		return dst
++	}
++	if ipInNets(ip, suspiciousIgnoreNets) {
++		return dst
++	}
++	return append(dst, suspiciousHit{source: source, ip: ip.String(), t: t})
++}
++
++func parseSecureLine(line string, now time.Time) (string, time.Time, bool) {
++	if !strings.Contains(line, "Failed password") && !strings.Contains(line, "Invalid user") {
++		return "", time.Time{}, false
++	}
++	m := sshPwdRe.FindStringSubmatch(line)
++	if m == nil {
++		return "", time.Time{}, false
++	}
++	tm := sshTimeRe.FindStringSubmatch(line)
++	if tm == nil {
++		return "", time.Time{}, false
++	}
++	t, err := time.Parse("Jan _2 15:04:05", strings.TrimSpace(tm[1]))
++	if err != nil {
++		return "", time.Time{}, false
++	}
++	t = t.AddDate(now.Year(), 0, 0)
++	if t.After(now.Add(48 * time.Hour)) {
++		t = t.AddDate(-1, 0, 0)
++	}
++	return m[1], t, true
++}
++
++func collectSuspiciousHits(now time.Time) []suspiciousHit {
++	var hits []suspiciousHit
++
++	// 1. /var/log/secure — sshd Failed password / Invalid user
++	if f, err := os.Open("/var/log/secure"); err == nil {
++		sc := bufio.NewScanner(f)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		for sc.Scan() {
++			if ip, t, ok := parseSecureLine(sc.Text(), now); ok {
++				hits = appendHit(hits, "ssh", ip, t, now)
++			}
++		}
++		f.Close()
++	}
++
++	// 2. /var/log/x-ui/3xui.log — Domain check failed ... IP=<addr>
++	if f, err := os.Open("/var/log/x-ui/3xui.log"); err == nil {
++		sc := bufio.NewScanner(f)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		for sc.Scan() {
++			line := sc.Text()
++			if !strings.Contains(line, "Domain check failed") {
++				continue
++			}
++			m := xuiDomainRe.FindStringSubmatch(line)
++			if m == nil {
++				continue
++			}
++			t, err := time.ParseInLocation("2006/01/02 15:04:05", m[1], time.Local)
++			if err != nil {
++				continue
++			}
++			hits = appendHit(hits, "domain", m[2], t, now)
++		}
++		f.Close()
++	}
++
++	// 3. /opt/frp/frps.log — token mismatch, IP 在前一条 client login info 行
++	if f, err := os.Open("/opt/frp/frps.log"); err == nil {
++		sc := bufio.NewScanner(f)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		lastIP := ""
++		for sc.Scan() {
++			line := sc.Text()
++			if m := frpsLoginRe.FindStringSubmatch(line); m != nil {
++				host := m[1]
++				if h, _, err := net.SplitHostPort(host); err == nil {
++					host = h
++				}
++				lastIP = strings.Trim(host, "[]")
++				continue
++			}
++			if frpsTokRe.MatchString(line) && lastIP != "" {
++				t := time.Time{}
++				if tm := frpsTimeRe.FindStringSubmatch(line); tm != nil {
++					t, _ = time.ParseInLocation("2006-01-02 15:04:05", tm[1], time.Local)
++				}
++				hits = appendHit(hits, "frps", lastIP, t, now)
++				lastIP = ""
++			}
++		}
++		f.Close()
++	}
++
++	// 4. /var/log/nginx/access.log — 直连源站的 4xx 扫描（remote_addr 非 CF、非本机）
++	if f, err := os.Open("/var/log/nginx/access.log"); err == nil {
++		sc := bufio.NewScanner(f)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		for sc.Scan() {
++			m := nginxAccessRe.FindStringSubmatch(sc.Text())
++			if m == nil {
++				continue
++			}
++			remote := m[1]
++			ip := net.ParseIP(remote)
++			if ip == nil || ipInNets(ip, suspiciousCFNets) {
++				continue
++			}
++			code, _ := strconv.Atoi(m[3])
++			if code != 400 && code != 403 && code != 404 && code != 444 {
++				continue
++			}
++			t, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2])
++			if err != nil {
++				continue
++			}
++			hits = appendHit(hits, "nginx", remote, t, now)
++		}
++		f.Close()
++	}
++
++	// 5. /var/log/nginx/heat_cf.log — CF 连接日志里 status>=400 的真实客户端 IP
++	if f, err := os.Open("/var/log/nginx/heat_cf.log"); err == nil {
++		sc := bufio.NewScanner(f)
++		sc.Buffer(make([]byte, 64*1024), 1024*1024)
++		for sc.Scan() {
++			m := heatCfRe.FindStringSubmatch(sc.Text())
++			if m == nil {
++				continue
++			}
++			ipStr := strings.TrimSpace(m[2])
++			if ipStr == "" || ipStr == "-" {
++				continue
++			}
++			code, _ := strconv.Atoi(m[4])
++			if code < 400 {
++				continue
++			}
++			t, err := time.Parse(time.RFC3339, m[1])
++			if err != nil {
++				continue
++			}
++			hits = appendHit(hits, "nginx", ipStr, t, now)
++		}
++		f.Close()
++	}
++
++	return hits
++}
++
++// ───────────────────────── 已封状态来源 ─────────────────────────
++
++type blockedEntry struct {
++	target string // 规范写法：裸 IP 或 CIDR
++	by     string // "script" | "fail2ban:<jail>"
++}
++
++func canonicalTarget(raw string) string {
++	raw = strings.TrimSpace(raw)
++	if strings.Contains(raw, "/") {
++		_, n, err := net.ParseCIDR(raw)
++		if err != nil {
++			return raw
++		}
++		return n.String()
++	}
++	ip := net.ParseIP(raw)
++	if ip == nil {
++		return raw
++	}
++	return ip.String()
++}
++
++func strip32(s string) string {
++	return strings.TrimSuffix(s, "/32")
++}
++
++func iptablesDropSources() []string {
++	out, err := runCmdTimed(5*time.Second, iptablesBin, "-S", "INPUT")
++	if err != nil {
++		return nil
++	}
++	var res []string
++	for _, line := range strings.Split(out, "\n") {
++		m := iptDropRe.FindStringSubmatch(strings.TrimRight(line, "\r"))
++		if m != nil {
++			res = append(res, m[1])
++		}
++	}
++	return res
++}
++
++func readBlockScriptTokens() (string, []string, bool) {
++	b, err := os.ReadFile(blockScannersPath)
++	if err != nil {
++		return "", nil, false
++	}
++	s := string(b)
++	loc := scriptForRe.FindStringSubmatchIndex(s)
++	if loc == nil {
++		return s, nil, false
++	}
++	return s, strings.Fields(s[loc[4]:loc[5]]), true
++}
++
++func fail2banBanned() map[string][]string {
++	res := map[string][]string{}
++	for _, jail := range suspiciousJails {
++		out, err := runCmdTimed(5*time.Second, fail2banClientBin, "status", jail)
++		if err != nil {
++			continue
++		}
++		for _, line := range strings.Split(out, "\n") {
++			idx := strings.Index(line, "Banned IP list:")
++			if idx < 0 {
++				continue
++			}
++			list := strings.TrimSpace(line[idx+len("Banned IP list:"):])
++			if list != "" {
++				res[jail] = append(res[jail], strings.Fields(list)...)
++			}
++		}
++	}
++	return res
++}
++
++func collectBlockedEntries() []blockedEntry {
++	seen := map[string]bool{}
++	var entries []blockedEntry
++	add := func(target, by string) {
++		key := target + "|" + by
++		if seen[key] {
++			return
++		}
++		seen[key] = true
++		entries = append(entries, blockedEntry{target: target, by: by})
++	}
++	for _, src := range iptablesDropSources() {
++		add(strip32(canonicalTarget(src)), "script")
++	}
++	if _, toks, ok := readBlockScriptTokens(); ok {
++		for _, t := range toks {
++			add(strip32(canonicalTarget(t)), "script")
++		}
++	}
++	for jail, ips := range fail2banBanned() {
++		for _, ip := range ips {
++			add(canonicalTarget(ip), "fail2ban:"+jail)
++		}
++	}
++	sort.Slice(entries, func(i, j int) bool {
++		if entries[i].target != entries[j].target {
++			return entries[i].target < entries[j].target
++		}
++		return entries[i].by < entries[j].by
++	})
++	return entries
++}
++
++// matchBlocked 返回命中该 IP/网段的封禁条目（IP 可落在某条 CIDR 规则内）。
++func matchBlocked(ipStr string, entries []blockedEntry) *blockedEntry {
++	ip := net.ParseIP(ipStr)
++	if ip == nil {
++		return nil
++	}
++	for i := range entries {
++		e := entries[i]
++		if !strings.Contains(e.target, "/") {
++			if ip.Equal(net.ParseIP(e.target)) {
++				return &entries[i]
++			}
++			continue
++		}
++		if _, n, err := net.ParseCIDR(e.target); err == nil && n.Contains(ip) {
++			return &entries[i]
++		}
++	}
++	return nil
++}
++
++// ───────────────────────── geo / ASN（取不到就算） ─────────────────────────
++
++type suspiciousGeoEntry struct {
++	Country string `json:"country"` // 中文国家名
++	ASN     string `json:"asn"`     // 目前无本地 ASN 库，通常为空
++}
++
++var (
++	suspiciousGeoMu  sync.Mutex
++	suspiciousGeoMap map[string]suspiciousGeoEntry
++)
++
++var countryCN = map[string]string{
++	"US": "美国", "CN": "中国", "RU": "俄罗斯", "DE": "德国", "FR": "法国", "GB": "英国",
++	"NL": "荷兰", "SG": "新加坡", "JP": "日本", "KR": "韩国", "HK": "中国香港", "TW": "中国台湾",
++	"MO": "中国澳门", "IN": "印度", "BR": "巴西", "CA": "加拿大", "AU": "澳大利亚", "IT": "意大利",
++	"ES": "西班牙", "SE": "瑞典", "CH": "瑞士", "AT": "奥地利", "PL": "波兰", "UA": "乌克兰",
++	"TR": "土耳其", "IR": "伊朗", "VN": "越南", "TH": "泰国", "ID": "印度尼西亚", "MY": "马来西亚",
++	"PH": "菲律宾", "PK": "巴基斯坦", "BD": "孟加拉国", "RO": "罗马尼亚", "BG": "保加利亚",
++	"CZ": "捷克", "FI": "芬兰", "NO": "挪威", "DK": "丹麦", "BE": "比利时", "AR": "阿根廷",
++	"MX": "墨西哥", "ZA": "南非", "EG": "埃及", "SA": "沙特阿拉伯", "AE": "阿联酋", "IL": "以色列",
++	"GR": "希腊", "HU": "匈牙利", "PT": "葡萄牙", "IE": "爱尔兰", "LT": "立陶宛", "LV": "拉脱维亚",
++	"EE": "爱沙尼亚", "MD": "摩尔多瓦", "KZ": "哈萨克斯坦", "PA": "巴拿马", "SC": "塞舌尔",
++	"BZ": "伯利兹", "CY": "塞浦路斯", "LU": "卢森堡", "IS": "冰岛", "NZ": "新西兰", "CL": "智利",
++	"CO": "哥伦比亚", "PE": "秘鲁", "NG": "尼日利亚", "KE": "肯尼亚", "MA": "摩洛哥", "DZ": "阿尔及利亚",
++	"IQ": "伊拉克", "JO": "约旦", "OM": "阿曼", "LK": "斯里兰卡", "NP": "尼泊尔", "MM": "缅甸",
++	"KH": "柬埔寨", "MN": "蒙古", "AD": "安道尔", "MC": "摩纳哥", "RS": "塞尔维亚", "HR": "克罗地亚",
++	"SI": "斯洛文尼亚", "SK": "斯洛伐克", "BA": "波黑", "MK": "北马其顿", "AL": "阿尔巴尼亚",
++	"GE": "格鲁吉亚", "AM": "亚美尼亚", "AZ": "阿塞拜疆", "UZ": "乌兹别克斯坦", "BY": "白俄罗斯",
++}
++
++func loadGeoCacheLocked() {
++	if suspiciousGeoMap != nil {
++		return
++	}
++	suspiciousGeoMap = map[string]suspiciousGeoEntry{}
++	b, err := os.ReadFile(suspiciousGeoCache)
++	if err != nil {
++		return
++	}
++	var raw map[string]suspiciousGeoEntry
++	if err := json.Unmarshal(b, &raw); err == nil && raw != nil {
++		suspiciousGeoMap = raw
++	}
++}
++
++func saveGeoCacheLocked() {
++	b, err := json.Marshal(suspiciousGeoMap)
++	if err != nil {
++		return
++	}
++	_ = os.MkdirAll(filepath.Dir(suspiciousGeoCache), 0o755)
++	_ = os.WriteFile(suspiciousGeoCache, b, 0o644)
++}
++
++var geoLineRe = regexp.MustCompile(`Edition:\s*([^,]+),\s*(.*)$`)
++
++// lookupGeo returns the cached / probed geo entry for a bare IPv4/IPv6 string.
++func lookupGeo(hostIP string) suspiciousGeoEntry {
++	ip := net.ParseIP(hostIP)
++	if ip == nil {
++		return suspiciousGeoEntry{}
++	}
++	key := ip.String()
++	suspiciousGeoMu.Lock()
++	defer suspiciousGeoMu.Unlock()
++	loadGeoCacheLocked()
++	if e, ok := suspiciousGeoMap[key]; ok {
++		return e
++	}
++	entry := suspiciousGeoEntry{}
++	bin := geoiplookupBin
++	if ip.To4() == nil {
++		bin = geoiplookup6Bin
++	}
++	if out, err := runCmdTimed(3*time.Second, bin, key); err == nil {
++		line := strings.TrimSpace(strings.Split(strings.TrimSpace(out), "\n")[0])
++		if m := geoLineRe.FindStringSubmatch(line); m != nil {
++			code := strings.ToUpper(strings.TrimSpace(m[1]))
++			name := strings.TrimSpace(m[2])
++			if code != "" && len(code) == 2 && code != "IP" {
++				if cn, ok := countryCN[code]; ok {
++					entry.Country = cn
++				} else if name != "" {
++					entry.Country = name
++				}
++			}
++		}
++	}
++	suspiciousGeoMap[key] = entry
++	saveGeoCacheLocked()
++	return entry
++}
++
++// ───────────────────────── 汇总 ─────────────────────────
++
++func collectSuspiciousPayload() *SuspiciousPayload {
++	now := time.Now()
++	hits := collectSuspiciousHits(now)
++	blocked := collectBlockedEntries()
++
++	type agg struct {
++		ip       string
++		count    int
++		srcCount map[string]int
++		last     time.Time
++	}
++	aggs := map[string]*agg{}
++	for _, h := range hits {
++		a := aggs[h.ip]
++		if a == nil {
++			a = &agg{ip: h.ip, srcCount: map[string]int{}}
++			aggs[h.ip] = a
++		}
++		a.count++
++		a.srcCount[h.source]++
++		if h.t.After(a.last) {
++			a.last = h.t
++		}
++	}
++
++	items := make([]SuspiciousItem, 0, len(aggs)+len(blocked))
++	seen := map[string]bool{}
++
++	for _, a := range aggs {
++		src := "unknown"
++		best := 0
++		for _, s := range suspiciousSourceOrder {
++			if c := a.srcCount[s]; c > best {
++				best = c
++				src = s
++			}
++		}
++		item := SuspiciousItem{
++			IP:          a.ip,
++			Source:      src,
++			SourceLabel: suspiciousSourceLabels[src],
++			Count:       a.count,
++			LastTs:      a.last.Format("2006-01-02 15:04:05"),
++		}
++		if b := matchBlocked(a.ip, blocked); b != nil {
++			item.Blocked = true
++			item.BlockedBy = b.by
++		}
++		items = append(items, item)
++		seen[a.ip] = true
++	}
++
++	// 已封名单里日志没命中的也列出来，状态显示已封。
++	for _, b := range blocked {
++		if seen[b.target] || strings.Contains(b.target, "/") {
++			// CIDR 条目的主机地址可能已在上面，跳过重复；纯 CIDR 本身仍展示一行
++			if seen[b.target] {
++				continue
++			}
++		}
++		// 同 target 多条（script + fail2ban）只要一条
++		dup := false
++		for _, it := range items {
++			if it.IP == b.target && it.Blocked {
++				dup = true
++				break
++			}
++		}
++		if dup {
++			continue
++		}
++		items = append(items, SuspiciousItem{
++			IP:          b.target,
++			Source:      "history",
++			SourceLabel: suspiciousSourceLabels["history"],
++			Blocked:     true,
++			BlockedBy:   b.by,
++		})
++		seen[b.target] = true
++	}
++
++	// 归属地（CIDR 用网络地址查）+ 可封禁性
++	for i := range items {
++		host := items[i].IP
++		if idx := strings.Index(host, "/"); idx >= 0 {
++			host = host[:idx]
++		}
++		items[i].Geo = lookupGeo(host).Country
++		why := blockableReason(items[i].IP)
++		items[i].Blockable = why == ""
++		items[i].BlockableWhy = why
++	}
++
++	sort.Slice(items, func(i, j int) bool {
++		if items[i].Count != items[j].Count {
++			return items[i].Count > items[j].Count
++		}
++		if items[i].LastTs != items[j].LastTs {
++			return items[i].LastTs > items[j].LastTs
++		}
++		return items[i].IP < items[j].IP
++	})
++
++	summary := SuspiciousSummary{
++		Tries24h: len(hits),
++		BySource: map[string]int{"ssh": 0, "domain": 0, "frps": 0, "nginx": 0},
++	}
++	for _, h := range hits {
++		summary.BySource[h.source]++
++	}
++	blockedCount := 0
++	for s := range blockedTargets(blocked) {
++		_ = s
++		blockedCount++
++	}
++	summary.Blocked = blockedCount
++	pending := 0
++	for _, it := range items {
++		if !it.Blocked && it.Source != "history" {
++			pending++
++		}
++	}
++	summary.Pending = pending
++
++	return &SuspiciousPayload{
++		GeneratedAt:  now.Unix(),
++		WindowHours:  int(suspiciousWindow / time.Hour),
++		Summary:      summary,
++		Items:        items,
++		BlockScript:  blockScannersPath,
++		Fail2banJail: suspiciousJails,
++	}
++}
++
++func blockedTargets(entries []blockedEntry) map[string]bool {
++	out := map[string]bool{}
++	for _, e := range entries {
++		out[e.target] = true
++	}
++	return out
++}
++
++// ───────────────────────── 封禁 / 解封 ─────────────────────────
++
++var suspiciousOpMu sync.Mutex
++
++// blockableReason returns "" when target is allowed to be blocked.
++func blockableReason(raw string) string {
++	ip, ones, isCIDR, err := parseBlockTarget(raw)
++	if err != nil {
++		return err.Error()
++	}
++	if ipInNets(ip, suspiciousProtectNets) {
++		return "本机 / 白名单 / Cloudflare / 保留地址，拒绝封禁"
++	}
++	if isCIDR && cidrOverlapsNets(ip, ones, suspiciousProtectNets) {
++		return "网段覆盖了本机 / 白名单 / Cloudflare / 保留地址，拒绝封禁"
++	}
++	return ""
++}
++
++// parseBlockTarget parses a bare IPv4 or an IPv4 CIDR (only IPv4 is supported for blocking).
++func parseBlockTarget(raw string) (ip net.IP, ones int, isCIDR bool, err error) {
++	s := strings.TrimSpace(raw)
++	if s == "" {
++		return nil, 0, false, fmt.Errorf("缺少 IP")
++	}
++	if strings.Contains(s, "/") {
++		p, n, e := net.ParseCIDR(s)
++		if e != nil {
++			return nil, 0, false, fmt.Errorf("IP/CIDR 格式不对")
++		}
++		ones, bits := n.Mask.Size()
++		if bits != 32 {
++			return nil, 0, false, fmt.Errorf("目前只支持 IPv4 封禁（IPv6 请手工用 ip6tables 处理）")
++		}
++		if ones < 16 {
++			return nil, 0, false, fmt.Errorf("掩码 /%d 过大，只允许 /16 或更细的网段", ones)
++		}
++		return p.To4(), ones, true, nil
++	}
++	p := net.ParseIP(s)
++	if p == nil {
++		return nil, 0, false, fmt.Errorf("IP 格式不对")
++	}
++	if p.To4() == nil {
++		return nil, 0, false, fmt.Errorf("目前只支持 IPv4 封禁（IPv6 请手工用 ip6tables 处理）")
++	}
++	return p.To4(), 32, false, nil
++}
++
++func targetString(ip net.IP, ones int, isCIDR bool) string {
++	v4 := ip.To4()
++	if !isCIDR || ones == 32 {
++		return v4.String()
++	}
++	return (&net.IPNet{IP: v4.Mask(net.CIDRMask(ones, 32)), Mask: net.CIDRMask(ones, 32)}).String()
++}
++
++// updateBlockScript adds/removes target from the "for net in ...; do" list.
++func updateBlockScript(target string, add bool) error {
++	b, err := os.ReadFile(blockScannersPath)
++	if err != nil {
++		return fmt.Errorf("读取 %s 失败: %v", blockScannersPath, err)
++	}
++	mode := os.FileMode(0o755)
++	if st, err := os.Stat(blockScannersPath); err == nil {
++		mode = st.Mode().Perm()
++	}
++	s := string(b)
++	loc := scriptForRe.FindStringSubmatchIndex(s)
++	if loc == nil {
++		return fmt.Errorf("%s 里没找到 for net in 列表行", blockScannersPath)
++	}
++	tokens := strings.Fields(s[loc[4]:loc[5]])
++	same := func(tok string) bool {
++		return canonicalTarget(strip32(tok)) == target
++	}
++	found := false
++	next := make([]string, 0, len(tokens)+1)
++	for _, t := range tokens {
++		if same(t) {
++			found = true
++			if !add {
++				continue
++			}
++		}
++		next = append(next, t)
++	}
++	if add && !found {
++		next = append(next, target)
++	}
++	if !add && !found {
++		return nil // 幂等：本来就没有
++	}
++	newScript := s[:loc[4]] + strings.Join(next, " ") + s[loc[5]:]
++	return os.WriteFile(blockScannersPath, []byte(newScript), mode)
++}
++
++// inputDropSourcesMatching returns iptables -S INPUT "-s" values that refer to target.
++func inputDropSourcesMatching(target string) []string {
++	var out []string
++	for _, src := range iptablesDropSources() {
++		if canonicalTarget(strip32(src)) == target {
++			out = append(out, src)
++		}
++	}
++	return out
++}
++
++// blockSuspiciousIP applies iptables -I INPUT 1 -s <ip> -j DROP and persists it.
++func blockSuspiciousIP(raw string) (string, string, error) {
++	suspiciousOpMu.Lock()
++	defer suspiciousOpMu.Unlock()
++
++	ip, ones, isCIDR, err := parseBlockTarget(raw)
++	if err != nil {
++		return "", "", err
++	}
++	target := targetString(ip, ones, isCIDR)
++	if reason := blockableReason(target); reason != "" {
++		return target, "", fmt.Errorf("%s", reason)
++	}
++
++	out := ""
++	if _, e := runCmdTimed(8*time.Second, iptablesBin, "-C", "INPUT", "-s", target, "-j", "DROP"); e != nil {
++		o, e2 := runCmdTimed(8*time.Second, iptablesBin, "-I", "INPUT", "1", "-s", target, "-j", "DROP")
++		if e2 != nil {
++			return target, o, fmt.Errorf("iptables 封禁失败: %v (output: %s)", e2, strings.TrimSpace(o))
++		}
++		out = strings.TrimSpace(o)
++		applied := true
++		if serr := updateBlockScript(target, true); serr != nil {
++			// 脚本没写成 → 回滚 iptables，避免重启后丢规则不一致
++			if applied {
++				_, _ = runCmdTimed(8*time.Second, iptablesBin, "-D", "INPUT", "-s", target, "-j", "DROP")
++			}
++			return target, out, serr
++		}
++	} else {
++		// iptables 已有这条：补写脚本保证开机恢复
++		if serr := updateBlockScript(target, true); serr != nil {
++			return target, out, serr
++		}
++		out = "iptables rule already present"
++	}
++	return target, out, nil
++}
++
++// unblockSuspiciousIP removes the iptables DROP rule, the script entry, and any fail2ban ban.
++func unblockSuspiciousIP(raw string) (string, string, error) {
++	suspiciousOpMu.Lock()
++	defer suspiciousOpMu.Unlock()
++
++	ip, ones, isCIDR, err := parseBlockTarget(raw)
++	if err != nil {
++		return "", "", err
++	}
++	target := targetString(ip, ones, isCIDR)
++
++	var notes []string
++	if err := updateBlockScript(target, false); err != nil {
++		notes = append(notes, "脚本更新失败: "+err.Error())
++	}
++
++	srcs := inputDropSourcesMatching(target)
++	removed := 0
++	for _, src := range srcs {
++		for i := 0; i < 5; i++ {
++			if _, e := runCmdTimed(8*time.Second, iptablesBin, "-D", "INPUT", "-s", src, "-j", "DROP"); e != nil {
++				break
++			}
++			removed++
++		}
++	}
++	if removed == 0 {
++		notes = append(notes, "iptables 无对应 DROP 规则")
++	}
++
++	hostIP := target
++	if idx := strings.Index(hostIP, "/"); idx >= 0 {
++		hostIP = hostIP[:idx]
++	}
++	for _, jail := range suspiciousJails {
++		if _, e := runCmdTimed(5*time.Second, fail2banClientBin, "set", jail, "unbanip", hostIP); e != nil {
++			continue
++		}
++		notes = append(notes, "fail2ban:"+jail+" 已解封")
++	}
++	if len(notes) == 0 {
++		notes = append(notes, "done")
++	}
++	return target, strings.Join(notes, "; "), nil
++}
+diff --git a/internal/web/controller/suspicious_test.go b/internal/web/controller/suspicious_test.go
+new file mode 100644
+index 00000000..4a1a636e
+--- /dev/null
++++ b/internal/web/controller/suspicious_test.go
+@@ -0,0 +1,97 @@
++package controller
++
++import (
++	"encoding/json"
++	"os"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++)
++
++// TestSuspiciousParsePure 用真实日志样例行校验解析函数（不读系统状态）。
++func TestSuspiciousParsePure(t *testing.T) {
++	now := parseNowStub()
++	// sshd
++	if ip, _, ok := parseSecureLine("Dec 25 00:53:24 racknerd-903b1b sshd[54742]: Invalid user f2btest from 127.0.0.1 port 48704", now); !ok || ip != "127.0.0.1" {
++		t.Fatalf("parseSecureLine failed: ip=%q ok=%v", ip, ok)
++	}
++	if ip, _, ok := parseSecureLine("Dec 25 10:00:01 host sshd[1]: Failed password for root from 203.0.113.7 port 2222 ssh2", now); !ok || ip != "203.0.113.7" {
++		t.Fatalf("parseSecureLine Failed password: ip=%q ok=%v", ip, ok)
++	}
++	if _, _, ok := parseSecureLine("Dec 25 10:00:01 host sshd[1]: Accepted publickey for root from 1.2.3.4 port 22", now); ok {
++		t.Fatal("Accepted line must not count")
++	}
++	// xui domain
++	m := xuiDomainRe.FindStringSubmatch(`2026/12/25 14:27:20 WARNING - Domain check failed, request rejected: host="192.119.88.133:2087" expected="heat.hondac.top" path="/" IP=199.165.159.101`)
++	if m == nil || m[2] != "199.165.159.101" {
++		t.Fatalf("xuiDomainRe: %v", m)
++	}
++	// nginx access
++	m = nginxAccessRe.FindStringSubmatch(`43.128.156.124 - - [25/Dec/2026:17:56:15 +0800] "GET / HTTP/1.1" 444 0 "-" "Mozilla/5.0" "-"`)
++	if m == nil || m[1] != "43.128.156.124" || m[3] != "444" {
++		t.Fatalf("nginxAccessRe: %v", m)
++	}
++	// heat_cf
++	m = heatCfRe.FindStringSubmatch(`2026-12-25T17:56:30+08:00 | 2607:9d00:2000:204::1811:b15c | GET heat.hondac.top/heat/panel/api/server/status | 200 | Mozilla/5.0`)
++	if m == nil || strings.TrimSpace(m[2]) != "2607:9d00:2000:204::1811:b15c" || m[4] != "200" {
++		t.Fatalf("heatCfRe: %v", m)
++	}
++	// frps
++	m = frpsLoginRe.FindStringSubmatch(`2026-12-25 16:57:43.645 [I] [server/service.go:100] client login info: ip [139.99.36.14:51234]`)
++	if m == nil || m[1] != "139.99.36.14:51234" {
++		t.Fatalf("frpsLoginRe: %v", m)
++	}
++	// 保护地址：必须拒绝封禁
++	for _, bad := range []string{
++		"127.0.0.1", "192.119.88.133", "2607:9d00:2000:204::1811:b15c",
++		"2607:9d00:2000:204::67c3:909b", "10.0.0.1", "192.168.1.1",
++		"104.16.0.1", "172.64.1.1", "2607:9d00:2000:204::/64", "104.16.0.0/13",
++		"0.0.0.0/0", "1.2.3.0/8", "", "not-an-ip",
++	} {
++		if reason := blockableReason(bad); reason == "" {
++			t.Errorf("blockableReason(%q) should reject", bad)
++		}
++	}
++	for _, good := range []string{"203.0.113.7", "203.0.113.0/24"} {
++		if reason := blockableReason(good); reason != "" {
++			t.Errorf("blockableReason(%q) unexpectedly rejected: %s", good, reason)
++		}
++	}
++}
++
++func parseNowStub() time.Time { return time.Now() }
++
++// TestSuspiciousLive 在 88.133 上跑：验证真实日志聚合结果和白名单保护。
++func TestSuspiciousLive(t *testing.T) {
++	if _, err := os.Stat("/var/log/secure"); err != nil {
++		t.Skip("not running on the panel host")
++	}
++	before := iptablesDropSources()
++	p := collectSuspiciousPayload()
++	b, _ := json.MarshalIndent(p.Summary, "", "  ")
++	t.Logf("summary: %s", string(b))
++	items, _ := json.MarshalIndent(p.Items, "", "  ")
++	t.Logf("items: %s", string(items))
++	for _, it := range p.Items {
++		switch it.IP {
++		case "127.0.0.1", "::1", "192.119.88.133", "2607:9d00:2000:204::67c3:909b":
++			t.Errorf("protected ip leaked into list: %s", it.IP)
++		}
++	}
++	// 拒绝路径不应改动 iptables 或 block-scanners.sh
++	scriptBefore, _ := os.ReadFile(blockScannersPath)
++	for _, bad := range []string{"127.0.0.1", "192.119.88.133", "2607:9d00:2000:204::1811:b15c", "104.16.0.1", "10.0.0.1"} {
++		if _, _, err := blockSuspiciousIP(bad); err == nil {
++			t.Errorf("blockSuspiciousIP(%q) must be rejected", bad)
++		}
++	}
++	after := iptablesDropSources()
++	if !reflect.DeepEqual(before, after) {
++		t.Errorf("iptables changed after rejected blocks:\nbefore=%v\nafter=%v", before, after)
++	}
++	scriptAfter, _ := os.ReadFile(blockScannersPath)
++	if string(scriptBefore) != string(scriptAfter) {
++		t.Errorf("block-scanners.sh changed after rejected blocks")
++	}
++}
 diff --git a/internal/web/translation/ar-EG.json b/internal/web/translation/ar-EG.json
-index 5e6436f9..ada6e625 100644
+index 5e6436f9..bf10d946 100644
 --- a/internal/web/translation/ar-EG.json
 +++ b/internal/web/translation/ar-EG.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "فاتح",
      "themeDark": "داكن",
      "themeUltraDark": "داكن فائق",
@@ -4989,11 +6746,12 @@ index 5e6436f9..ada6e625 100644
 +    "themeSystem": "النظام",
 +    "dailyTraffic": "حركة المرور اليومية",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "زيارة",
        "yourBrand": "علامتك التجارية هنا",
        "yourBrandText": "ضع شركتك أمام آلاف مسؤولي الخوادم الذين يفتحون 3X-UI كل يوم."
@@ -5008,10 +6766,10 @@ index 5e6436f9..ada6e625 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/en-US.json b/internal/web/translation/en-US.json
-index b556f289..5d342a6e 100644
+index b556f289..de17106a 100644
 --- a/internal/web/translation/en-US.json
 +++ b/internal/web/translation/en-US.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Light",
      "themeDark": "Dark",
      "themeUltraDark": "Ultra Dark",
@@ -5019,11 +6777,12 @@ index b556f289..5d342a6e 100644
 +    "themeSystem": "System",
 +    "dailyTraffic": "Daily Traffic",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Visit",
        "yourBrand": "Your brand here",
        "yourBrandText": "Put your company in front of thousands of server admins who open 3X-UI every day."
@@ -5038,10 +6797,10 @@ index b556f289..5d342a6e 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/es-ES.json b/internal/web/translation/es-ES.json
-index fcb027f2..ea23a7ad 100644
+index fcb027f2..702ea822 100644
 --- a/internal/web/translation/es-ES.json
 +++ b/internal/web/translation/es-ES.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Claro",
      "themeDark": "Oscuro",
      "themeUltraDark": "Ultra oscuro",
@@ -5049,11 +6808,12 @@ index fcb027f2..ea23a7ad 100644
 +    "themeSystem": "Sistema",
 +    "dailyTraffic": "Tráfico diario",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Visitar",
        "yourBrand": "Tu marca aquí",
        "yourBrandText": "Muestra tu empresa a miles de administradores de servidores que abren 3X-UI cada día."
@@ -5068,10 +6828,10 @@ index fcb027f2..ea23a7ad 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/fa-IR.json b/internal/web/translation/fa-IR.json
-index f52e84ea..aae24b2b 100644
+index f52e84ea..30703bc5 100644
 --- a/internal/web/translation/fa-IR.json
 +++ b/internal/web/translation/fa-IR.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "روشن",
      "themeDark": "تیره",
      "themeUltraDark": "تیره فوق‌العاده",
@@ -5079,11 +6839,12 @@ index f52e84ea..aae24b2b 100644
 +    "themeSystem": "سیستم",
 +    "dailyTraffic": "ترافیک روزانه",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "مشاهده",
        "yourBrand": "جای برند شما",
        "yourBrandText": "شرکت خود را جلوی چشم هزاران ادمین سروری بگذارید که هر روز 3X-UI را باز می‌کنند."
@@ -5098,10 +6859,10 @@ index f52e84ea..aae24b2b 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/id-ID.json b/internal/web/translation/id-ID.json
-index ed3bc113..d761a292 100644
+index ed3bc113..bf817f82 100644
 --- a/internal/web/translation/id-ID.json
 +++ b/internal/web/translation/id-ID.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Terang",
      "themeDark": "Gelap",
      "themeUltraDark": "Gelap Ultra",
@@ -5109,11 +6870,12 @@ index ed3bc113..d761a292 100644
 +    "themeSystem": "Sistem",
 +    "dailyTraffic": "Trafik Harian",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Kunjungi",
        "yourBrand": "Merek Anda di sini",
        "yourBrandText": "Tampilkan perusahaan Anda kepada ribuan admin server yang membuka 3X-UI setiap hari."
@@ -5128,10 +6890,10 @@ index ed3bc113..d761a292 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/ja-JP.json b/internal/web/translation/ja-JP.json
-index a9f558af..5c8e26b7 100644
+index a9f558af..8d5adf81 100644
 --- a/internal/web/translation/ja-JP.json
 +++ b/internal/web/translation/ja-JP.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "ライト",
      "themeDark": "ダーク",
      "themeUltraDark": "ウルトラダーク",
@@ -5139,11 +6901,12 @@ index a9f558af..5c8e26b7 100644
 +    "themeSystem": "システム",
 +    "dailyTraffic": "日別トラフィック",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "訪問",
        "yourBrand": "ここにあなたのブランドを",
        "yourBrandText": "毎日 3X-UI を開く何千人ものサーバー管理者に御社をアピールできます。"
@@ -5158,10 +6921,10 @@ index a9f558af..5c8e26b7 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/pt-BR.json b/internal/web/translation/pt-BR.json
-index c09513d2..85227496 100644
+index c09513d2..3a9c7506 100644
 --- a/internal/web/translation/pt-BR.json
 +++ b/internal/web/translation/pt-BR.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Claro",
      "themeDark": "Escuro",
      "themeUltraDark": "Ultra escuro",
@@ -5169,11 +6932,12 @@ index c09513d2..85227496 100644
 +    "themeSystem": "Sistema",
 +    "dailyTraffic": "Tráfego Diário",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Visitar",
        "yourBrand": "Sua marca aqui",
        "yourBrandText": "Coloque sua empresa diante de milhares de administradores de servidores que abrem o 3X-UI todos os dias."
@@ -5188,10 +6952,10 @@ index c09513d2..85227496 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/ru-RU.json b/internal/web/translation/ru-RU.json
-index 3d653048..9e92d450 100644
+index 3d653048..82d71091 100644
 --- a/internal/web/translation/ru-RU.json
 +++ b/internal/web/translation/ru-RU.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Светлая",
      "themeDark": "Тёмная",
      "themeUltraDark": "Ультратёмная",
@@ -5199,11 +6963,12 @@ index 3d653048..9e92d450 100644
 +    "themeSystem": "Системная",
 +    "dailyTraffic": "Суточный трафик",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Перейти",
        "yourBrand": "Здесь может быть ваш бренд",
        "yourBrandText": "Покажите свою компанию тысячам администраторов серверов, которые каждый день открывают 3X-UI."
@@ -5218,10 +6983,10 @@ index 3d653048..9e92d450 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/sk-SK.json b/internal/web/translation/sk-SK.json
-index 2d3805ee..abe5138c 100644
+index 2d3805ee..8f5e0e84 100644
 --- a/internal/web/translation/sk-SK.json
 +++ b/internal/web/translation/sk-SK.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Svetlá",
      "themeDark": "Tmavá",
      "themeUltraDark": "Ultra tmavá",
@@ -5229,11 +6994,12 @@ index 2d3805ee..abe5138c 100644
 +    "themeSystem": "Systém",
 +    "dailyTraffic": "Denná prevádzka",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Navštíviť",
        "yourBrand": "Miesto pre vašu značku",
        "yourBrandText": "Predstavte svoju spoločnosť tisícom správcov serverov, ktorí denne otvárajú 3X-UI."
@@ -5248,10 +7014,10 @@ index 2d3805ee..abe5138c 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/tr-TR.json b/internal/web/translation/tr-TR.json
-index 5e74b288..dc275244 100644
+index 5e74b288..549fc127 100644
 --- a/internal/web/translation/tr-TR.json
 +++ b/internal/web/translation/tr-TR.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Açık",
      "themeDark": "Koyu",
      "themeUltraDark": "Ultra koyu",
@@ -5259,11 +7025,12 @@ index 5e74b288..dc275244 100644
 +    "themeSystem": "Sistem",
 +    "dailyTraffic": "Günlük Trafik",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Ziyaret et",
        "yourBrand": "Markanız burada",
        "yourBrandText": "Şirketinizi her gün 3X-UI açan binlerce sunucu yöneticisinin önüne çıkarın."
@@ -5278,10 +7045,10 @@ index 5e74b288..dc275244 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/uk-UA.json b/internal/web/translation/uk-UA.json
-index 7b6a72e1..de09405f 100644
+index 7b6a72e1..ac0e5644 100644
 --- a/internal/web/translation/uk-UA.json
 +++ b/internal/web/translation/uk-UA.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Світла",
      "themeDark": "Темна",
      "themeUltraDark": "Ультратемна",
@@ -5289,11 +7056,12 @@ index 7b6a72e1..de09405f 100644
 +    "themeSystem": "Системна",
 +    "dailyTraffic": "Добовий трафік",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Перейти",
        "yourBrand": "Тут може бути ваш бренд",
        "yourBrandText": "Покажіть свою компанію тисячам адміністраторів серверів, які щодня відкривають 3X-UI."
@@ -5308,10 +7076,10 @@ index 7b6a72e1..de09405f 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/vi-VN.json b/internal/web/translation/vi-VN.json
-index 52a37ad8..ed2b371b 100644
+index 52a37ad8..a2f94519 100644
 --- a/internal/web/translation/vi-VN.json
 +++ b/internal/web/translation/vi-VN.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "Sáng",
      "themeDark": "Tối",
      "themeUltraDark": "Siêu tối",
@@ -5319,11 +7087,12 @@ index 52a37ad8..ed2b371b 100644
 +    "themeSystem": "Hệ thống",
 +    "dailyTraffic": "Lưu lượng hàng ngày",
 +    "certs": "Certificates",
-+    "network": "Network"
++    "network": "Network",
++    "suspiciousIp": "Suspicious IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "Truy cập",
        "yourBrand": "Thương hiệu của bạn ở đây",
        "yourBrandText": "Đưa công ty bạn đến hàng nghìn quản trị viên máy chủ mở 3X-UI mỗi ngày."
@@ -5338,10 +7107,10 @@ index 52a37ad8..ed2b371b 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/zh-CN.json b/internal/web/translation/zh-CN.json
-index 075c355d..a3b56278 100644
+index 075c355d..4de4f8cb 100644
 --- a/internal/web/translation/zh-CN.json
 +++ b/internal/web/translation/zh-CN.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "浅色",
      "themeDark": "深色",
      "themeUltraDark": "极致深色",
@@ -5349,11 +7118,12 @@ index 075c355d..a3b56278 100644
 +    "themeSystem": "跟随系统",
 +    "dailyTraffic": "每日流量",
 +    "certs": "证书管理",
-+    "network": "网络监控"
++    "network": "网络监控",
++    "suspiciousIp": "可疑 IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "访问",
        "yourBrand": "您的品牌展示位",
        "yourBrandText": "让每天打开 3X-UI 的数千名服务器管理员看到您的公司。"
@@ -5368,10 +7138,10 @@ index 075c355d..a3b56278 100644
    },
    "tgbot": {
 diff --git a/internal/web/translation/zh-TW.json b/internal/web/translation/zh-TW.json
-index 430e9d26..248e94ba 100644
+index 430e9d26..1eba3445 100644
 --- a/internal/web/translation/zh-TW.json
 +++ b/internal/web/translation/zh-TW.json
-@@ -134,7 +134,10 @@
+@@ -134,7 +134,11 @@
      "themeLight": "淺色",
      "themeDark": "深色",
      "themeUltraDark": "極致深色",
@@ -5379,11 +7149,12 @@ index 430e9d26..248e94ba 100644
 +    "themeSystem": "跟隨系統",
 +    "dailyTraffic": "每日流量",
 +    "certs": "憑證管理",
-+    "network": "網路監控"
++    "network": "網路監控",
++    "suspiciousIp": "可疑 IP"
    },
    "pages": {
      "login": {
-@@ -2910,6 +2913,13 @@
+@@ -2910,6 +2914,13 @@
        "visit": "造訪",
        "yourBrand": "您的品牌展示位",
        "yourBrandText": "讓每天打開 3X-UI 的數千名伺服器管理員看到您的公司。"
@@ -5439,7 +7210,7 @@ index f7ea9ac5..f6861dbc 100644
  	}
 diff --git a/push-dist.sh b/push-dist.sh
 new file mode 100644
-index 00000000..aa939152
+index 00000000..72df87d0
 --- /dev/null
 +++ b/push-dist.sh
 @@ -0,0 +1,34 @@
@@ -5462,11 +7233,11 @@ index 00000000..aa939152
 +fi
 +
 +echo "== 2/3 上传 dist（IPv6 直连，gzip -1 流式）"
-+tar -C internal/web/dist -cf - . | gzip -1 | ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" \
++tar -C internal/web/dist -cf - . | gzip -1 | ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" \
 +  'rm -rf /usr/local/x-ui/dist.new && mkdir -p /usr/local/x-ui/dist.new && gunzip -c | tar -C /usr/local/x-ui/dist.new -xf -'
 +
 +echo "== 3/3 切换 + 验证"
-+ssh -6 -o StrictHostKeyChecking=no "root@[$V6]" '
++ssh -6 -p 9968 -o StrictHostKeyChecking=no "root@[$V6]" '
 +set -e
 +rm -rf /usr/local/x-ui/dist.old
 +mv /usr/local/x-ui/dist /usr/local/x-ui/dist.old 2>/dev/null || true
@@ -5479,7 +7250,7 @@ index 00000000..aa939152
 +echo "== 总耗时 $(( $(date +%s) - T0 )) 秒"
 diff --git a/repatch.sh b/repatch.sh
 new file mode 100644
-index 00000000..cd7a3d11
+index 00000000..665dcccf
 --- /dev/null
 +++ b/repatch.sh
 @@ -0,0 +1,196 @@
@@ -5499,7 +7270,7 @@ index 00000000..cd7a3d11
 +cd "$(dirname "$0")"
 +
 +V6='2607:9d00:2000:204::67c3:909b'
-+SSH=(ssh -6 -o StrictHostKeyChecking=no -o LogLevel=ERROR "root@[$V6]")
++SSH=(ssh -6 -p 9968 -o StrictHostKeyChecking=no -o LogLevel=ERROR "root@[$V6]")
 +SCP=(scp -6 -o StrictHostKeyChecking=no -o LogLevel=ERROR)
 +T0=$(date +%s)
 +MODE=auto
