@@ -76,3 +76,15 @@ scp -C x-ui-musl root@<vps>:/root/xui-patch/x-ui.bin.musl
 | `xui-ch-panel-v3.13.0.patch` | 当前，v3.13.0 全量补丁（每日流量/证书页/网络监控/外置 dist/ops） |
 | `xui-ch-panel-v3.12.0.patch` | 历史 v3.12.0 |
 | `xui-ch-dailypage-v3.12.0.patch` | 历史 v3.12.0（仅每日流量） |
+
+## 一键跨版本（repatch.sh）
+
+```bash
+cd 3x-ui            # 本地长期工作目录，含 _tools/go + _tools/zig + 暖 GOCACHE
+./repatch.sh                      # 纯官方更新后：自动判断快路/全路，补回面板补丁 + 中文菜单
+./repatch.sh --to v3.13.5 --dry-run   # 先只打分支（apply 旧基线补丁 + 自动解已知冲突），不编译不部署
+./repatch.sh --to v3.13.5             # 一键跨版本：拉 tag → apply → npm install(按需) → build → deploy → 中文菜单
+./repatch.sh --cn                 # 只恢复中文菜单
+```
+
+`auto-resolve-conflicts.py` 自动处理两类已知冲突（`go.mod` 依赖并集、`dist.go` 的 serveDistPage 签名取上游 + body 用 readDistPage），其余冲突会停下交人工。
